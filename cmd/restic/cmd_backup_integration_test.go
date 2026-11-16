@@ -477,6 +477,136 @@ func TestBackupExcludeScopedGlob(t *testing.T) {
 	}
 }
 
+func TestBackupExcludeScopedGlobUnion(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		scopes   []globScope
+		excludes []string
+		kept     []string
+		rejected []string
+	}{
+		{
+			name: "identical roots with unrestricted library",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.jpg"}},
+				{Paths: []string{"photos"}, Patterns: []string{}},
+			},
+			kept: []string{"photos/a.jpg", "photos/a.png", "other/a.jpg"},
+		},
+		{
+			name: "all libraries reject",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.jpg"}},
+				{Paths: []string{"photos"}, Patterns: []string{"**/a.*"}},
+			},
+			kept:     []string{"photos/a.png", "other/a.jpg", "photos-other/a.jpg"},
+			rejected: []string{"photos/a.jpg"},
+		},
+		{
+			name: "empty paths do not override exclusions",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.jpg"}},
+				{Paths: []string{}, Patterns: []string{}},
+			},
+			kept:     []string{"other/a.jpg"},
+			rejected: []string{"photos/a.jpg"},
+		},
+		{
+			name: "different patterns preserve both libraries",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.jpg"}},
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.png"}},
+			},
+			kept: []string{"photos/a.jpg", "photos/a.png", "other/a.jpg"},
+		},
+		{
+			name: "nested root beneath rejected ancestor",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/blocked"}},
+				{Paths: []string{"photos/blocked/deep/nested"}, Patterns: []string{"**/*.png"}},
+			},
+			kept: []string{"photos/a.jpg", "photos/blocked/deep/nested/a.jpg", "other/a.jpg"},
+			rejected: []string{
+				"photos/blocked/a.jpg",
+				"photos/blocked/deep/a.jpg",
+				"photos/blocked/deep/nested/a.png",
+			},
+		},
+		{
+			name: "unrestricted nested root beneath rejected scope root",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/photos"}},
+				{Paths: []string{"photos/blocked/deep/nested"}},
+			},
+			kept:     []string{"photos/blocked/deep/nested/a.jpg", "other/a.jpg"},
+			rejected: []string{"photos/a.jpg", "photos/blocked/a.jpg", "photos/blocked/deep/a.jpg"},
+		},
+		{
+			name: "ordinary exclusions still reject",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/*.jpg"}},
+				{Paths: []string{"photos"}},
+			},
+			excludes: []string{"*.jpg"},
+			kept:     []string{"photos/a.png"},
+			rejected: []string{"photos/a.jpg", "other/a.jpg"},
+		},
+		{
+			name: "ordinary exclusions still prune nested roots",
+			scopes: []globScope{
+				{Paths: []string{"photos"}, Patterns: []string{"**/blocked"}},
+				{Paths: []string{"photos/blocked/deep/nested"}},
+			},
+			excludes: []string{"blocked"},
+			kept:     []string{"photos/a.jpg", "other/a.jpg"},
+			rejected: []string{"photos/blocked/deep/nested/a.jpg"},
+		},
+	} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse=%v", test.name, reverse), func(t *testing.T) {
+				env, cleanup := withTestEnvironment(t)
+				defer cleanup()
+
+				testRunInit(t, env.gopts)
+				datadir := filepath.Join(env.base, "testdata")
+				for _, filename := range append(slices.Clone(test.kept), test.rejected...) {
+					fp := filepath.Join(datadir, filepath.FromSlash(filename))
+					rtest.OK(t, os.MkdirAll(filepath.Dir(fp), 0755))
+					rtest.OK(t, os.WriteFile(fp, []byte(filename), 0o666))
+				}
+
+				opts := BackupOptions{}
+				opts.Excludes = test.excludes
+				for _, scope := range test.scopes {
+					scope.Paths = slices.Clone(scope.Paths)
+					for i, path := range scope.Paths {
+						scope.Paths[i] = filepath.Join(datadir, filepath.FromSlash(path))
+					}
+
+					spec, err := json.Marshal(scope)
+					rtest.OK(t, err)
+					opts.ExcludeScopedGlobs = append(opts.ExcludeScopedGlobs, string(spec))
+				}
+
+				if reverse {
+					slices.Reverse(opts.ExcludeScopedGlobs)
+				}
+
+				testRunBackup(t, filepath.Dir(env.testdata), []string{"testdata"}, opts, env.gopts)
+				_, snapshotID := lastSnapshot(map[string]struct{}{}, loadSnapshotMap(t, env.gopts))
+				files := testRunLs(t, env.gopts, snapshotID)
+				for _, filename := range test.kept {
+					rtest.Assert(t, includes(files, "/testdata/"+filename), "expected %q in snapshot", filename)
+				}
+
+				for _, filename := range test.rejected {
+					rtest.Assert(t, !includes(files, "/testdata/"+filename), "expected %q excluded from snapshot", filename)
+				}
+			})
+		}
+	}
+}
+
 func TestBackupExcludeScopedGlobInvalid(t *testing.T) {
 	env, cleanup := withTestEnvironment(t)
 	defer cleanup()
