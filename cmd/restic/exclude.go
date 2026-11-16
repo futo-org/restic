@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"path/filepath"
-	"slices"
 
 	"github.com/restic/restic/internal/archiver"
 	"github.com/restic/restic/internal/debug"
@@ -42,47 +41,85 @@ type globScope struct {
 	Patterns []string `json:"patterns"`
 }
 
-// rejectByScopedGlob returns a RejectByNameFunc for one scope, given as JSON.
-// It rejects a path under one of the scope's paths that matches one of its
-// patterns.
-func rejectByScopedGlob(spec string) (archiver.RejectByNameFunc, error) {
-	var scope globScope
-	err := json.Unmarshal([]byte(spec), &scope)
-	if err != nil {
-		return nil, errors.Fatalf("--iexclude-scoped-glob: %v", err)
+// rejectByScopedGlob rejects paths excluded by every scope containing them,
+// while allowing traversal to nested import roots. Scopes are given as JSON.
+func rejectByScopedGlob(specs []string) (archiver.RejectByNameFunc, error) {
+	type compiledScope struct {
+		paths []string
+		globs []filter.Glob
 	}
 
-	for _, path := range scope.Paths {
-		if !filepath.IsAbs(path) {
-			return nil, errors.Fatalf("--iexclude-scoped-glob: path %q is not absolute", path)
-		}
-	}
-
-	globs := make([]filter.Glob, 0, len(scope.Patterns))
-	for _, pattern := range scope.Patterns {
-		glob, err := filter.ParseGlob(pattern)
+	scopes := make([]compiledScope, 0, len(specs))
+	for _, spec := range specs {
+		var scope globScope
+		err := json.Unmarshal([]byte(spec), &scope)
 		if err != nil {
-			return nil, errors.Fatalf("--iexclude-scoped-glob: Invalid exclusion pattern '%s': %v", pattern, err)
+			return nil, errors.Fatalf("--iexclude-scoped-glob: %v", err)
 		}
 
-		globs = append(globs, glob)
+		for i, path := range scope.Paths {
+			if !filepath.IsAbs(path) {
+				return nil, errors.Fatalf("--iexclude-scoped-glob: path %q is not absolute", path)
+			}
+
+			scope.Paths[i] = filepath.Clean(path)
+		}
+
+		globs := make([]filter.Glob, 0, len(scope.Patterns))
+		for _, pattern := range scope.Patterns {
+			glob, err := filter.ParseGlob(pattern)
+			if err != nil {
+				return nil, errors.Fatalf("--iexclude-scoped-glob: Invalid exclusion pattern '%s': %v", pattern, err)
+			}
+
+			globs = append(globs, glob)
+		}
+
+		scopes = append(scopes, compiledScope{paths: scope.Paths, globs: globs})
 	}
 
 	return func(item string) bool {
-		inScope := slices.ContainsFunc(scope.Paths, func(path string) bool {
-			return fs.HasPathPrefix(path, item)
-		})
+		inScope := false
+		for _, scope := range scopes {
+			for _, root := range scope.paths {
+				if !fs.HasPathPrefix(root, item) {
+					continue
+				}
+
+				inScope = true
+				rejected := false
+				for path := item; ; path = filepath.Dir(path) {
+					for _, glob := range scope.globs {
+						if glob.Match(path) {
+							rejected = true
+							break
+						}
+					}
+
+					if rejected || filepath.Clean(path) == root {
+						break
+					}
+				}
+
+				if !rejected {
+					return false
+				}
+			}
+		}
+
 		if !inScope {
 			return false
 		}
 
-		for _, glob := range globs {
-			if glob.Match(item) {
-				debug.Log("path %q excluded by a scoped glob pattern", item)
-				return true
+		for _, scope := range scopes {
+			for _, root := range scope.paths {
+				if root != filepath.Clean(item) && fs.HasPathPrefix(item, root) {
+					return false
+				}
 			}
 		}
 
-		return false
+		debug.Log("path %q excluded by a scoped glob pattern", item)
+		return true
 	}, nil
 }
