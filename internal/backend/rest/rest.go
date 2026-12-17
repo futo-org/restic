@@ -131,7 +131,7 @@ func (b *Backend) Hasher() hash.Hash {
 
 // Save stores data in the backend at the handle.
 func (b *Backend) Save(ctx context.Context, h backend.Handle, rd backend.RewindReader) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := resetOnCancel(ctx)
 	defer cancel()
 
 	// make sure that client.Post() cannot close the reader by wrapping it

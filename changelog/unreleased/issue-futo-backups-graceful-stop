@@ -1,0 +1,26 @@
+Enhancement: Stop `backup` without losing its progress
+
+Stopping a backup cancelled it at once: data that was read but not yet stored
+was thrown away, and so was everything since the last checkpoint of the resume
+journal.
+
+With `--graceful-stop`, the first SIGINT or SIGTERM now stops the backup
+instead. It reads no new files, waits for the data that is already being
+saved, stores the remaining packs and the index, and records the finished
+files in the resume journal, so that the next run continues from there. A
+second signal cancels the backup as before. With `--stop-on-stdin-close`,
+closing stdin stops the backup the same way, which also works on Windows,
+where a parent process cannot send these signals. A stopped backup creates no
+snapshot and exits with code 130.
+
+A stopped backup ends within `--stop-timeout`, 15 seconds by default, even if
+the connection is slow or the backend cannot be reached. Uploads that do not
+finish in the first third of that time are dropped, and the next run reads
+their files again. Use `--stop-timeout 0` to wait for all uploads.
+
+Cancelling an upload to a REST server without TLS now also discards the data
+that was already handed to the operating system. A lock refresh that hangs no
+longer delays the end of any command by up to 15 minutes.
+
+https://github.com/restic/restic/issues/2367
+https://github.com/restic/restic/issues/2960

@@ -250,6 +250,11 @@ func (r *packerManager) newPacker() (pck *packer, err error) {
 // savePacker stores p in the backend.
 func (r *Repository) savePacker(ctx context.Context, t restic.BlobType, p *packer) error {
 	debug.Log("save packer for %v with %d blobs (%d bytes)\n", t, p.Packer.Count(), p.Packer.Size())
+	if err := r.checkAbandoned(ctx); err != nil {
+		_ = p.tmpfile.Close()
+		return err
+	}
+
 	err := p.Packer.Finalize()
 	if err != nil {
 		return err
@@ -289,9 +294,9 @@ func (r *Repository) savePacker(ctx context.Context, t restic.BlobType, p *packe
 		return err
 	}
 
-	err = r.be.Save(ctx, h, rrd)
+	err = r.uploadPack(ctx, h, rrd)
 	if err != nil {
-		debug.Log("Save(%v) error: %v", h, err)
+		_ = p.tmpfile.Close()
 		return err
 	}
 

@@ -34,6 +34,7 @@ const (
 	resumeRecordMaxPlaintext = 1 << 20
 	resumeFileMaxContentSize = 16 << 20
 	resumeRecordMaxSize      = 64 << 20
+	resumeHeldMaxSize        = 32 << 20
 
 	resumeLockSuffix = ".lock"
 	resumeTempSuffix = ".tmp"
@@ -89,8 +90,19 @@ type ResumeJournal struct {
 	pending map[string][]*data.Node
 	written map[string]struct{}
 
+	held     []heldFiles
+	heldSize int
+
 	trees map[string]restic.ID
 	files map[string][][]byte
+}
+
+// Recording reports whether the journal still records the progress of the
+// backup. It stops recording after a write fails.
+func (j *ResumeJournal) Recording() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return !j.broken
 }
 
 // ResumeStats describes what a journal offers to the current backup.
@@ -469,9 +481,9 @@ func (j *ResumeJournal) fileDone(snPath string, node *data.Node) {
 }
 
 // dirDone records the tree of a directory once it has been handed to the
-// repository. Files of the directory that are not recorded yet are only kept
-// when earlier ticks already recorded some of them: the tree may still be
-// lost with its pack, and then those records are all that is left.
+// repository. The tree may still be lost with its pack. Files of the directory
+// that are not recorded yet are then only kept when earlier ticks already
+// recorded some of them, or when the backup is stopped and not killed.
 func (j *ResumeJournal) dirDone(snPath string, tree restic.ID) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -482,14 +494,74 @@ func (j *ResumeJournal) dirDone(snPath string, tree restic.ID) {
 		return
 	}
 
-	if _, ok := j.written[snPath]; ok {
+	_, written := j.written[snPath]
+	if written {
 		delete(j.written, snPath)
 		j.appendFiles(snPath, pending)
 	}
+	j.appendDir(snPath, tree)
+	if !written {
+		encodeFiles(snPath, pending, func(record []byte) {
+			j.hold(heldFiles{dir: snPath, tree: tree, record: record})
+		})
+	}
+}
 
-	enc := newResumeEncoder(resumeRecordDir, snPath)
+func (j *ResumeJournal) appendDir(dir string, tree restic.ID) {
+	enc := newResumeEncoder(resumeRecordDir, dir)
 	enc.id(tree)
 	j.append(enc.buf)
+}
+
+// heldFiles is a record of files in a finished directory that stays in memory
+// until the tree of the directory is stored. Only a stop that could not store
+// the tree needs it, and writing all of them would add every file of the backup
+// to the journal.
+type heldFiles struct {
+	dir    string
+	tree   restic.ID
+	record []byte
+}
+
+func (j *ResumeJournal) hold(files heldFiles) {
+	j.held = append(j.held, files)
+	j.heldSize += len(files.record)
+	if j.heldSize > resumeHeldMaxSize {
+		j.appendHeld()
+	}
+}
+
+func (j *ResumeJournal) dropHeld(stored func(tree restic.ID) bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.held = slices.DeleteFunc(j.held, func(files heldFiles) bool {
+		return stored(files.tree)
+	})
+	j.heldSize = 0
+	for _, files := range j.held {
+		j.heldSize += len(files.record)
+	}
+}
+
+// appendHeld records the held files. The tree of their directory is recorded
+// again because files only give way to a stored tree that comes after them.
+func (j *ResumeJournal) appendHeld() {
+	for _, files := range j.held {
+		j.append(files.record)
+		j.appendDir(files.dir, files.tree)
+	}
+	j.held, j.heldSize = nil, 0
+}
+
+// keepFiles records every finished file that is not recorded yet and whose
+// tree may not be stored, as a stop can drop the open tree packs.
+func (j *ResumeJournal) keepFiles() {
+	j.flushFiles()
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.appendHeld()
 }
 
 // flushFiles records the files finished since the last tick in directories
@@ -518,6 +590,10 @@ func (j *ResumeJournal) flushFiles() {
 }
 
 func (j *ResumeJournal) appendFiles(dir string, nodes []*data.Node) {
+	encodeFiles(dir, nodes, j.append)
+}
+
+func encodeFiles(dir string, nodes []*data.Node, save func(record []byte)) {
 	for len(nodes) > 0 {
 		n, size := 0, 0
 		for n < len(nodes) && n < resumeRecordMaxNodes {
@@ -530,7 +606,7 @@ func (j *ResumeJournal) appendFiles(dir string, nodes []*data.Node) {
 
 		enc := newResumeEncoder(resumeRecordFiles, dir)
 		enc.files(nodes[:n])
-		j.append(enc.buf)
+		save(enc.buf)
 		nodes = nodes[n:]
 	}
 }

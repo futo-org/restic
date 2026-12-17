@@ -1,6 +1,7 @@
 package archiver
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -230,6 +231,7 @@ type interruptTest struct {
 	journalDir string
 	walk       uint
 	flags      uint
+	tick       time.Duration
 }
 
 // The smallest pack size lets a few MiB of small files fill a data pack.
@@ -323,7 +325,7 @@ func (e *interruptTest) openJournal(repo *repository.Repository) *ResumeJournal 
 }
 
 func (e *interruptTest) archiver(repo *repository.Repository, filesystem fs.FS, journal *ResumeJournal) *Archiver {
-	arch := New(repo, filesystem, Options{WalkConcurrency: e.walk, ResumeInterval: time.Hour})
+	arch := New(repo, filesystem, Options{WalkConcurrency: e.walk, ResumeInterval: cmp.Or(e.tick, time.Hour)})
 	arch.ChangeIgnoreFlags = e.flags
 	arch.Resume = journal
 	arch.Error = func(item string, err error) error {

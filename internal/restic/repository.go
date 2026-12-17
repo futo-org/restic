@@ -10,6 +10,10 @@ import (
 // ErrInvalidData is used to report that a file is corrupted
 var ErrInvalidData = errors.New("invalid data returned")
 
+// ErrStopped is returned when an operation was asked to stop early and kept
+// the work done so far.
+var ErrStopped = errors.New("stopped before completion")
+
 // Repository stores data in a backend. It provides high-level functions and
 // transparently encrypts/decrypts data.
 type Repository interface {
@@ -37,6 +41,9 @@ type Repository interface {
 	// WithUploader starts the necessary workers to upload new blobs. Once the callback returns,
 	// the workers are stopped and the index is written to the repository. The callback must use
 	// the passed context and must not keep references to any of its parameters after returning.
+	// When the callback returns an error wrapping ErrStopped, the blobs saved so far are still
+	// written to the repository before that error is returned. Such an error is also returned
+	// when the repository dropped blobs that the callback saved, see Repository.AbandonUploads.
 	WithBlobUploader(ctx context.Context, fn func(ctx context.Context, uploader BlobSaverWithAsync) error) error
 
 	// List calls the function fn for each file of type t in the repository.

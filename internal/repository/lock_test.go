@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -169,6 +170,92 @@ func TestLockSuccessfulRefresh(t *testing.T) {
 		}
 		// Unlock should not crash
 		unlock()
+	})
+}
+
+// stuckRefreshBackend never answers when a lock is created while locked is set,
+// although it may store it.
+type stuckRefreshBackend struct {
+	backend.Backend
+	stores bool
+	locked bool
+}
+
+func (b *stuckRefreshBackend) Save(ctx context.Context, h backend.Handle, rd backend.RewindReader) error {
+	refresh := h.Type == backend.LockFile && b.locked
+	b.locked = b.locked || h.Type == backend.LockFile
+	if !refresh {
+		return b.Backend.Save(ctx, h, rd)
+	}
+	if b.stores {
+		if err := b.Backend.Save(ctx, h, rd); err != nil {
+			return err
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestUnlockDoesNotWaitForStuckRefresh(t *testing.T) {
+	t.Parallel()
+	for _, stores := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stores the lock %v", stores), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo, be := openLockTestRepo(t, func(r backend.Backend) (backend.Backend, error) {
+					return &stuckRefreshBackend{Backend: r, stores: stores}, nil
+				})
+
+				var logged []string
+				unlock, _, err := lockerInst.Lock(context.Background(), repo, false, 0, func(string) {}, func(format string, args ...any) {
+					logged = append(logged, fmt.Sprintf(format, args...))
+				})
+				rtest.OK(t, err)
+
+				// the next refresh is already due when the lock is released
+				time.Sleep(2*lockerInst.refreshInterval + time.Second)
+				start := time.Now()
+				unlock()
+				rtest.Equals(t, createCancelDelay, time.Since(start), "time to unlock")
+				rtest.Equals(t, 0, len(logged), fmt.Sprintf("messages while unlocking: %q", logged))
+
+				rtest.OK(t, be.List(context.Background(), backend.LockFile, func(fi backend.FileInfo) error {
+					t.Errorf("lock %v was not removed", fi.Name)
+					return nil
+				}))
+			})
+		})
+	}
+}
+
+type slowListBackend struct {
+	backend.Backend
+	delay time.Duration
+}
+
+func (b slowListBackend) List(ctx context.Context, t backend.FileType, fn func(backend.FileInfo) error) error {
+	if err := cancelableDelay(ctx, b.delay); err != nil {
+		return err
+	}
+	return b.Backend.List(ctx, t, fn)
+}
+
+func TestLockCancelledWhileItIsCreated(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		repo, be := openLockTestRepo(t, func(r backend.Backend) (backend.Backend, error) {
+			stuck := &stuckRefreshBackend{Backend: r, stores: true, locked: true}
+			return slowListBackend{Backend: stuck, delay: 2 * createCancelDelay}, nil
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_, _, err := LockRepo(ctx, repo, false, 0, func(string) {}, func(string, ...any) {})
+		rtest.Assert(t, errors.Is(err, context.DeadlineExceeded), "unexpected error %v", err)
+
+		rtest.OK(t, be.List(context.Background(), backend.LockFile, func(fi backend.FileInfo) error {
+			t.Errorf("lock %v was not removed", fi.Name)
+			return nil
+		}))
 	})
 }
 
