@@ -93,6 +93,14 @@ type ResumeJournal struct {
 	files map[string][][]byte
 }
 
+// Recording reports whether the journal still records the progress of the
+// backup. It stops recording after a write fails.
+func (j *ResumeJournal) Recording() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return !j.broken
+}
+
 // ResumeStats describes what a journal offers to the current backup.
 type ResumeStats struct {
 	Dirs, Files int

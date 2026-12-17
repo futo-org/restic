@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -98,6 +99,8 @@ type BackupOptions struct {
 	WalkConcurrency   uint
 	NoScan            bool
 	SkipIfUnchanged   bool
+	GracefulStop      bool
+	StopOnStdinClose  bool
 
 	readConcurrencyFlag *pflag.Flag
 	walkConcurrencyFlag *pflag.Flag
@@ -145,6 +148,8 @@ func (opts *BackupOptions) AddFlags(f *pflag.FlagSet) {
 		f.BoolVar(&opts.ExcludeCloudFiles, "exclude-cloud-files", false, "excludes online-only cloud files (such as OneDrive, iCloud drive, …)")
 	}
 	f.BoolVar(&opts.SkipIfUnchanged, "skip-if-unchanged", false, "skip snapshot creation if identical to parent snapshot")
+	f.BoolVar(&opts.GracefulStop, "graceful-stop", false, "on the first SIGINT or SIGTERM, stop the backup and save its progress for the next run instead of cancelling it (a second signal cancels)")
+	f.BoolVar(&opts.StopOnStdinClose, "stop-on-stdin-close", false, "stop the backup and save its progress for the next run once stdin is closed (stdin must be a pipe that stays open until then)")
 
 	opts.readConcurrencyFlag = f.Lookup("read-concurrency")
 	opts.walkConcurrencyFlag = f.Lookup("walk-concurrency")
@@ -312,15 +317,27 @@ func readFilenamesRaw(r io.Reader) (names []string, err error) {
 
 // Check returns an error when an invalid combination of options was set.
 func (opts BackupOptions) Check(gopts global.Options, args []string) error {
+	filesFrom := append(append(slices.Clone(opts.FilesFrom), opts.FilesFromVerbatim...), opts.FilesFromRaw...)
 	if gopts.Password == "" && !gopts.InsecureNoPassword {
 		if opts.Stdin {
 			return errors.Fatal("cannot read both password and data from stdin")
 		}
 
-		filesFrom := append(append(opts.FilesFrom, opts.FilesFromVerbatim...), opts.FilesFromRaw...)
 		if slices.Contains(filesFrom, "-") {
 			return errors.Fatal("unable to read password from stdin when data is to be read from stdin, use --password-file or $RESTIC_PASSWORD")
 		}
+
+		if opts.StopOnStdinClose {
+			return errors.Fatal("--stop-on-stdin-close cannot be used when the password is read from stdin, use --password-file or $RESTIC_PASSWORD")
+		}
+	}
+
+	if (opts.GracefulStop || opts.StopOnStdinClose) && (opts.Stdin || opts.StdinCommand) {
+		return errors.Fatal("--graceful-stop and --stop-on-stdin-close cannot be used with --stdin or --stdin-from-command, whose backups cannot be continued")
+	}
+
+	if opts.StopOnStdinClose && slices.Contains(filesFrom, "-") {
+		return errors.Fatal("--stop-on-stdin-close cannot be used when the files to back up are read from stdin")
 	}
 
 	if opts.Stdin || opts.StdinCommand {
@@ -564,6 +581,11 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 	if err != nil {
 		return err
 	}
+	if opts.StopOnStdinClose {
+		if err := checkStopInput(term.InputRaw()); err != nil {
+			return err
+		}
+	}
 
 	success := true
 	targets, err := collectTargets(opts, args, printer.E, term.InputRaw())
@@ -573,6 +595,19 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		} else {
 			return err
 		}
+	}
+
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	requestStop := func() {
+		stopOnce.Do(func() {
+			ignoreBrokenPipe()
+			close(stop)
+		})
+	}
+	if opts.StopOnStdinClose {
+		ignoreBrokenPipe()
+		stopOnInputClose(term.InputRaw(), requestStop)
 	}
 
 	timeStamp := time.Now()
@@ -754,12 +789,18 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		ParentSnapshot:  parentSnapshot,
 		ProgramVersion:  "restic " + global.Version,
 		SkipIfUnchanged: opts.SkipIfUnchanged,
+		Stop:            stop,
 	}
 
 	if !gopts.JSON {
 		printer.V("start backup on %v", targets)
 	}
+	restoreSignals := func() {}
+	if opts.GracefulStop {
+		restoreSignals = stopOnFirstSignal(requestStop)
+	}
 	_, id, summary, err := arch.Snapshot(ctx, targets, snapshotOpts)
+	restoreSignals()
 	if err == nil && resume != nil {
 		if err := resume.Remove(); err != nil {
 			debug.Log("unable to remove resume journal: %v", err)
@@ -771,6 +812,13 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 
 	// let's see if one returned an error
 	werr := wg.Wait()
+
+	if errors.Is(err, restic.ErrStopped) {
+		if resume != nil && resume.Recording() && !gopts.JSON {
+			printer.P("the next backup continues with the files saved so far")
+		}
+		return fmt.Errorf("backup %w", err)
+	}
 
 	// return original error
 	if err != nil {

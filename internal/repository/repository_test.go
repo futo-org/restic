@@ -721,3 +721,21 @@ func TestFlushTreePacksReturnsWhenCancelled(t *testing.T) {
 	})
 	rtest.Assert(t, errors.Is(err, interrupted), "unexpected error %v", err)
 }
+
+func TestWithBlobUploaderFlushesWhenStopped(t *testing.T) {
+	repo, _, be := repository.TestRepositoryWithVersion(t, 2)
+	ctx := context.Background()
+
+	data := []byte("data saved before the stop")
+	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		_, _, _, err := uploader.SaveBlob(ctx, restic.DataBlob, data, restic.ID{}, false)
+		rtest.OK(t, err)
+		return fmt.Errorf("backup %w", restic.ErrStopped)
+	})
+	rtest.Assert(t, errors.Is(err, restic.ErrStopped), "unexpected error %v", err)
+
+	reopened := repository.TestOpenBackend(t, be)
+	rtest.OK(t, reopened.LoadIndex(ctx, restic.NoopTerminalCounterFactory))
+	_, ok := reopened.LookupBlobSize(restic.BlobHandle{Type: restic.DataBlob, ID: restic.Hash(data)})
+	rtest.Assert(t, ok, "data saved before the stop is missing from the stored index")
+}
