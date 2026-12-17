@@ -590,13 +590,13 @@ func (r *Repository) WithBlobUploader(ctx context.Context, fn func(ctx context.C
 		}()
 		err := fn(ctx, &blobSaverRepo{repo: r})
 		inCallback = false
-		if err != nil {
+		if err != nil && !errors.Is(err, restic.ErrStopped) {
 			return err
 		}
 		if err := r.flush(ctx); err != nil {
 			return fmt.Errorf("error flushing repository: %w", err)
 		}
-		return nil
+		return err
 	})
 	return wg.Wait()
 }

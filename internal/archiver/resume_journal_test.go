@@ -1295,3 +1295,13 @@ func TestResumeJournalStatsCountsFilesOnce(t *testing.T) {
 	rtest.Equals(t, []string{"f", "g"}, resumeNodeNames(j.takeFiles("/d")))
 	rtest.OK(t, j.Close())
 }
+
+func TestResumeJournalStopsRecordingAfterWriteFailure(t *testing.T) {
+	j := openTestResumeJournal(t, rtest.TempDir(t), testResumeAEAD(t, 1), newTestTreeIndex())
+	rtest.Assert(t, j.Recording(), "a new journal does not record")
+
+	rtest.OK(t, j.file.Close())
+	j.dirDone("/dir", testResumeTree("dir"))
+	rtest.Assert(t, !j.Recording(), "the journal still records after a failed write")
+	_ = j.Close()
+}
