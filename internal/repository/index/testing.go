@@ -8,7 +8,7 @@ import (
 )
 
 func TestMergeIndex(t testing.TB, mi *MasterIndex) ([]*Index, int, restic.IDSet) {
-	finalIndexes := mi.finalizeNotFinalIndexes()
+	finalIndexes, _ := mi.finalizeNotFinalIndexes()
 	ids := restic.NewIDSet()
 	for _, idx := range finalIndexes {
 		id := restic.NewRandomID()
