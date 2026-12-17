@@ -2,12 +2,16 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"sync"
 	"testing"
 
+	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/repository/crypto"
+	"github.com/restic/restic/internal/repository/pack"
 	"github.com/restic/restic/internal/restic"
 	"github.com/restic/restic/internal/test"
 )
@@ -98,6 +102,114 @@ func TestPackerManagerWithOversizeBlob(t *testing.T) {
 
 	// oversized blob must be stored in a separate packfile
 	test.Assert(t, packFiles == 2, "unexpected number of packfiles %v, expected 2", packFiles)
+}
+
+func takePendingPackers(t *testing.T, pm *packerManager, _ *[]*packer) []*packer {
+	pending, _, err := pm.TakePending()
+	test.OK(t, err)
+	return pending
+}
+
+func flushPackers(t *testing.T, pm *packerManager, flushed *[]*packer) []*packer {
+	test.OK(t, pm.Flush(context.TODO()))
+	return *flushed
+}
+
+func TestPackerManagerMergeKeepsHeaderEntriesLimit(t *testing.T) {
+	limit := int(pack.MaxHeaderEntries)
+	half := limit / 2
+
+	for _, tc := range []struct {
+		name   string
+		take   func(t *testing.T, pm *packerManager, flushed *[]*packer) []*packer
+		counts []int
+		want   []int
+	}{
+		{"merged", takePendingPackers, []int{3, 4}, []int{7}},
+		{"merged up to the limit", takePendingPackers, []int{half, limit - half}, []int{limit}},
+		{"kept apart beyond the limit", takePendingPackers, []int{half + 1, limit - half}, []int{half + 1, limit - half}},
+		{"kept apart beyond the limit by Flush", flushPackers, []int{limit - half, half + 1}, []int{limit - half, half + 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var flushed []*packer
+			pm := newPackerManager(crypto.NewRandomKey(), restic.TreeBlob, MaxPackSize, len(tc.counts), func(_ context.Context, _ restic.BlobType, p *packer) error {
+				flushed = append(flushed, p)
+				return nil
+			})
+			for i, count := range tc.counts {
+				p, err := pm.newPacker()
+				test.OK(t, err)
+				for range count {
+					// compressed entries are the largest, only they fill the header at MaxHeaderEntries
+					_, err := p.Add(restic.TreeBlob, restic.ID{}, nil, 1)
+					test.OK(t, err)
+				}
+				pm.packers[i] = p
+			}
+
+			var counts []int
+			for _, p := range tc.take(t, pm, &flushed) {
+				counts = append(counts, p.Count())
+				test.OK(t, p.Finalize())
+			}
+			test.Equals(t, tc.want, counts)
+		})
+	}
+}
+
+func TestPackerManagerTakePendingReturnsQueuedPacks(t *testing.T) {
+	for _, track := range []bool{true, false} {
+		t.Run(fmt.Sprintf("trackQueued=%v", track), func(t *testing.T) {
+			var queued []*packer
+			pm := newPackerManager(crypto.NewRandomKey(), restic.TreeBlob, MinPackSize, defaultPackerCount, func(_ context.Context, _ restic.BlobType, p *packer) error {
+				queued = append(queued, p)
+				return nil
+			})
+			pm.trackQueued = track
+
+			_, err := pm.SaveBlob(context.TODO(), restic.TreeBlob, restic.ID{1}, make([]byte, MinPackSize), 0)
+			test.OK(t, err)
+			_, err = pm.SaveBlob(context.TODO(), restic.TreeBlob, restic.ID{2}, []byte("pending"), 0)
+			test.OK(t, err)
+			test.Equals(t, 1, len(queued))
+
+			pending, stored, err := pm.TakePending()
+			test.OK(t, err)
+			test.Equals(t, 1, len(pending))
+			test.Equals(t, 1, pending[0].Count())
+			if !track {
+				test.Equals(t, 0, len(stored))
+				return
+			}
+			test.Equals(t, 1, len(stored))
+			test.Assert(t, stored[0] == (<-chan struct{})(queued[0].stored), "TakePending returned the channel of another packer")
+
+			_, stored, err = pm.TakePending()
+			test.OK(t, err)
+			test.Equals(t, 0, len(stored))
+		})
+	}
+}
+
+func TestPackerManagerMergeClosesMergedTempFile(t *testing.T) {
+	pm := newPackerManager(crypto.NewRandomKey(), restic.TreeBlob, MaxPackSize, 2, func(context.Context, restic.BlobType, *packer) error {
+		return nil
+	})
+	var packers []*packer
+	for i := range 2 {
+		p, err := pm.newPacker()
+		test.OK(t, err)
+		_, err = p.Add(restic.TreeBlob, restic.ID{byte(i)}, []byte("tree"), 0)
+		test.OK(t, err)
+		pm.packers[i] = p
+		packers = append(packers, p)
+	}
+
+	pending, _, err := pm.TakePending()
+	test.OK(t, err)
+	test.Equals(t, []*packer{packers[0]}, pending)
+	test.Assert(t, errors.Is(packers[1].tmpfile.Close(), os.ErrClosed), "the temp file of the merged packer is still open")
+	test.OK(t, packers[0].tmpfile.Close())
 }
 
 func BenchmarkPackerManager(t *testing.B) {

@@ -220,7 +220,7 @@ func TestArchiverSave(t *testing.T) {
 				wg, ctx := errgroup.WithContext(ctx)
 				arch.runWorkers(ctx, wg, uploader)
 
-				node, excluded, err := arch.save(ctx, "/", filepath.Join(tempdir, "file"), nil, false)
+				node, excluded, err := arch.save(ctx, "/", filepath.Join(tempdir, "file"), nil, nil, false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -296,7 +296,7 @@ func TestArchiverSaveReaderFS(t *testing.T) {
 				wg, ctx := errgroup.WithContext(ctx)
 				arch.runWorkers(ctx, wg, uploader)
 
-				node, excluded, err := arch.save(ctx, "/", filename, nil, false)
+				node, excluded, err := arch.save(ctx, "/", filename, nil, nil, false)
 				t.Logf("Save returned %v %v", node, err)
 				if err != nil {
 					t.Fatal(err)
@@ -845,7 +845,7 @@ func TestArchiverSaveDir(t *testing.T) {
 				arch.runWorkers(ctx, wg, uploader)
 				meta, err := testFS.OpenFile(test.target, fs.O_NOFOLLOW, true)
 				rtest.OK(t, err)
-				ft, err := arch.saveDir(ctx, "/", test.target, meta, nil, nil)
+				ft, err := arch.saveDir(ctx, "/", test.target, meta, nil, nil, nil)
 				rtest.OK(t, err)
 				rtest.OK(t, meta.Close())
 
@@ -948,7 +948,7 @@ func TestArchiverSaveDirDuplicateExcludedEntry(t *testing.T) {
 		arch.runWorkers(ctx, wg, uploader)
 		meta, err := testFS.OpenFile(".", fs.O_NOFOLLOW, true)
 		rtest.OK(t, err)
-		ft, err := arch.saveDir(ctx, "/", ".", meta, previousTree, nil)
+		ft, err := arch.saveDir(ctx, "/", ".", meta, previousTree, nil, nil)
 		rtest.OK(t, err)
 		rtest.OK(t, meta.Close())
 
@@ -991,7 +991,7 @@ func TestArchiverSaveDirIncremental(t *testing.T) {
 			arch.runWorkers(ctx, wg, uploader)
 			meta, err := testFS.OpenFile(tempdir, fs.O_NOFOLLOW, true)
 			rtest.OK(t, err)
-			ft, err := arch.saveDir(ctx, "/", tempdir, meta, nil, nil)
+			ft, err := arch.saveDir(ctx, "/", tempdir, meta, nil, nil, nil)
 			rtest.OK(t, err)
 			rtest.OK(t, meta.Close())
 
@@ -1189,7 +1189,7 @@ func TestArchiverSaveTree(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				fn, _, err := arch.saveTree(ctx, "/", atree, nil, nil)
+				fn, _, err := arch.saveTree(ctx, "/", atree, nil, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2622,7 +2622,7 @@ func TestRacyFileTypeSwap(t *testing.T) {
 				arch.runWorkers(ctx, wg, uploader)
 
 				// fs.Track will panic if the file was not closed
-				_, excluded, err := arch.save(ctx, "/", tempfile, nil, false)
+				_, excluded, err := arch.save(ctx, "/", tempfile, nil, nil, false)
 				rtest.Assert(t, err != nil && strings.Contains(err.Error(), "changed type, refusing to archive"), "save() returned wrong error: %v", err)
 				tpe := "file"
 				if dirError {
@@ -2710,7 +2710,7 @@ func TestIrregularFile(t *testing.T) {
 	ctx := t.Context()
 
 	arch := New(repo, fs.Track{FS: override}, Options{})
-	_, excluded, err := arch.save(ctx, "/", tempfile, nil, false)
+	_, excluded, err := arch.save(ctx, "/", tempfile, nil, nil, false)
 	if err == nil {
 		t.Fatalf("Save() should have failed")
 	}
@@ -2759,7 +2759,7 @@ func TestDisappearedFile(t *testing.T) {
 	// the subsequent file.Stat() call. Thus test both cases.
 	for _, errorOnOpen := range []bool{false, true} {
 		arch := New(repo, fs.Track{FS: &missingFS{FS: fs.NewLocal(), errorOnOpen: errorOnOpen}}, Options{})
-		_, excluded, err := arch.save(ctx, "/", filepath.Join(tempdir, "testdir"), nil, false)
+		_, excluded, err := arch.save(ctx, "/", filepath.Join(tempdir, "testdir"), nil, nil, false)
 		rtest.OK(t, err)
 		rtest.Assert(t, excluded, "testfile should have been excluded")
 	}

@@ -576,3 +576,148 @@ func TestSaveBlobAsyncErrorHandling(t *testing.T) {
 	rtest.Assert(t, errors.Is(err, context.Canceled), "expected context canceled error, got %v", err)
 	rtest.Assert(t, callbackCalled.Load(), "callback was not called")
 }
+
+func TestFlushTreePacksSurvivesInterruption(t *testing.T) {
+	repo, _, be := repository.TestRepositoryWithVersion(t, 2)
+	ctx := context.Background()
+	interrupted := errors.New("interrupted")
+
+	tree := []byte(`{"nodes":[]}`)
+	data := []byte("data still in an open packer")
+	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		_, _, _, err := uploader.SaveBlob(ctx, restic.TreeBlob, tree, restic.ID{}, false)
+		rtest.OK(t, err)
+		rtest.OK(t, uploader.(interface {
+			FlushTreePacks(ctx context.Context) error
+		}).FlushTreePacks(ctx))
+		_, _, _, err = uploader.SaveBlob(ctx, restic.DataBlob, data, restic.ID{}, false)
+		rtest.OK(t, err)
+		return interrupted
+	})
+	rtest.Assert(t, errors.Is(err, interrupted), "unexpected error %v", err)
+
+	reopened := repository.TestOpenBackend(t, be)
+	rtest.OK(t, reopened.LoadIndex(ctx, restic.NoopTerminalCounterFactory))
+	_, ok := reopened.LookupBlobSize(restic.BlobHandle{Type: restic.TreeBlob, ID: restic.Hash(tree)})
+	rtest.Assert(t, ok, "flushed tree is missing from the stored index")
+	_, ok = reopened.LookupBlobSize(restic.BlobHandle{Type: restic.DataBlob, ID: restic.Hash(data)})
+	rtest.Assert(t, !ok, "data of an open packer must not be flushed")
+}
+
+type treePackFlusher interface {
+	FlushTreePacks(ctx context.Context) error
+}
+
+type blockingTreePackBackend struct {
+	backend.Backend
+	block   atomic.Bool
+	blocked chan struct{}
+	release chan struct{}
+	stored  chan struct{}
+}
+
+func newBlockingTreePackBackend() *blockingTreePackBackend {
+	return &blockingTreePackBackend{
+		Backend: mem.New(),
+		blocked: make(chan struct{}),
+		release: make(chan struct{}),
+		stored:  make(chan struct{}),
+	}
+}
+
+func (be *blockingTreePackBackend) Save(ctx context.Context, h backend.Handle, rd backend.RewindReader) error {
+	if h.Type != backend.PackFile || !h.IsMetadata || !be.block.CompareAndSwap(true, false) {
+		return be.Backend.Save(ctx, h, rd)
+	}
+	close(be.blocked)
+	select {
+	case <-be.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	err := be.Backend.Save(ctx, h, rd)
+	close(be.stored)
+	return err
+}
+
+func queueBlockedTreePack(ctx context.Context, t *testing.T, be *blockingTreePackBackend, uploader restic.BlobSaver) []byte {
+	t.Helper()
+	full := rtest.Random(23, repository.MinPackSize)
+	be.block.Store(true)
+	_, _, _, err := uploader.SaveBlob(ctx, restic.TreeBlob, full, restic.ID{}, false)
+	rtest.OK(t, err)
+	<-be.blocked
+	return full
+}
+
+func TestFlushTreePacksWaitsForQueuedTreePacks(t *testing.T) {
+	be := newBlockingTreePackBackend()
+	repo, _ := repository.TestRepositoryWithBackend(t, be, 0, repository.Options{PackSize: repository.MinPackSize})
+	ctx := context.Background()
+	interrupted := errors.New("interrupted")
+
+	open := []byte(`{"nodes":[]}`)
+	var full []byte
+	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		_, _, _, err := uploader.SaveBlob(ctx, restic.TreeBlob, open, restic.ID{}, false)
+		rtest.OK(t, err)
+		full = queueBlockedTreePack(ctx, t, be, uploader)
+
+		done := make(chan error, 1)
+		go func() {
+			err := uploader.(treePackFlusher).FlushTreePacks(ctx)
+			select {
+			case <-be.stored:
+			default:
+				err = errors.Join(err, errors.New("returned before the queued tree pack was stored"))
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("FlushTreePacks returned while a queued tree pack was being uploaded: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(be.release)
+		rtest.OK(t, <-done)
+		return interrupted
+	})
+	rtest.Assert(t, errors.Is(err, interrupted), "unexpected error %v", err)
+
+	reopened := repository.TestOpenBackend(t, be.Backend)
+	rtest.OK(t, reopened.LoadIndex(ctx, restic.NoopTerminalCounterFactory))
+	for _, tree := range [][]byte{open, full} {
+		id := restic.Hash(tree)
+		_, ok := reopened.LookupBlobSize(restic.BlobHandle{Type: restic.TreeBlob, ID: id})
+		rtest.Assert(t, ok, "tree %v saved before FlushTreePacks is missing from the stored index", id.Str())
+	}
+}
+
+func TestFlushTreePacksReturnsWhenCancelled(t *testing.T) {
+	be := newBlockingTreePackBackend()
+	repo, _ := repository.TestRepositoryWithBackend(t, be, 0, repository.Options{PackSize: repository.MinPackSize})
+	interrupted := errors.New("interrupted")
+
+	err := repo.WithBlobUploader(context.Background(), func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		queueBlockedTreePack(ctx, t, be, uploader)
+
+		flushCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			done <- uploader.(treePackFlusher).FlushTreePacks(flushCtx)
+		}()
+		cancel()
+
+		select {
+		case err := <-done:
+			rtest.Assert(t, errors.Is(err, context.Canceled), "FlushTreePacks returned %v, want context.Canceled", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("FlushTreePacks did not return after its context was cancelled")
+		}
+
+		close(be.release)
+		return interrupted
+	})
+	rtest.Assert(t, errors.Is(err, interrupted), "unexpected error %v", err)
+}

@@ -55,6 +55,11 @@ type Summary struct {
 	Files, Dirs    ChangeStats
 	ProcessedBytes uint64
 	ItemStats
+
+	// FilesResumed and BytesResumed count the files stored by an interrupted
+	// backup that were reused instead of read again.
+	FilesResumed uint
+	BytesResumed uint64
 }
 
 // Add adds other to the current ItemStats.
@@ -133,6 +138,15 @@ type Archiver struct {
 
 	// for excluded items
 	ExcludedItem func(path string)
+
+	// Resume offers the files stored by an interrupted run of this backup and
+	// records the progress of this one. It is optional.
+	Resume *ResumeJournal
+
+	// ResumedFile is called for every file reused from Resume.
+	ResumedFile func(size uint64)
+
+	persistProgress func(ctx context.Context) error
 }
 
 // Flags for the ChangeIgnoreFlags bitfield.
@@ -157,6 +171,10 @@ type Options struct {
 	// sequential walk; higher values hide filesystem latency, which dominates
 	// incremental backups of network filesystems.
 	WalkConcurrency uint
+
+	// ResumeInterval sets how often the progress of the backup is persisted
+	// for a later resume, when Archiver.Resume is set.
+	ResumeInterval time.Duration
 }
 
 // applyDefaults returns a copy of o with the default options set for all unset
@@ -182,6 +200,11 @@ func (o Options) applyDefaults() Options {
 		o.WalkConcurrency = 1
 	}
 
+	if o.ResumeInterval == 0 {
+		// restic saves a pending index once it is this old
+		o.ResumeInterval = 10 * time.Minute
+	}
+
 	return o
 }
 
@@ -198,6 +221,7 @@ func New(repo archiverRepo, filesystem fs.FS, opts Options) *Archiver {
 		StartFile:    func(string) {},
 		CompleteBlob: func(uint64) {},
 		ExcludedItem: func(string) {},
+		ResumedFile:  func(uint64) {},
 	}
 
 	if arch.Options.WalkConcurrency > 1 {
@@ -360,7 +384,7 @@ func (arch *Archiver) wrapLoadTreeError(id restic.ID, err error) error {
 
 // saveDir stores a directory in the repo and returns the node. snPath is the
 // path within the current snapshot.
-func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, meta fs.File, previous data.TreeNodeIterator, complete fileCompleteFunc) (d futureNode, err error) {
+func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, meta fs.File, previous data.TreeNodeIterator, resumed []data.TreeNodeIterator, complete fileCompleteFunc) (d futureNode, err error) {
 	debug.Log("%v %v", snPath, dir)
 
 	treeNode, names, err := arch.dirToNodeAndEntries(snPath, dir, meta)
@@ -379,7 +403,7 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 		}
 	}()
 
-	finder := data.NewTreeFinder(previous)
+	finder := newPreviousFinder(previous, resumed)
 	defer finder.Close()
 
 	for i, name := range names {
@@ -402,7 +426,7 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 		}
 
 		pathname := arch.FS.Join(dir, name)
-		oldNode, err := finder.Find(name)
+		oldNode, resumedNodes, err := finder.Find(name)
 		err = arch.error(pathname, err)
 		if err != nil {
 			return futureNode{}, err
@@ -416,12 +440,12 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 			go func() {
 				defer arch.stopWalker()
 				defer close(entry.done)
-				entry.fn, entry.excluded, entry.err = arch.save(ctx, snItem, pathname, oldNode, false)
+				entry.fn, entry.excluded, entry.err = arch.save(ctx, snItem, pathname, oldNode, resumedNodes, false)
 			}()
 			continue
 		}
 
-		entry.fn, entry.excluded, entry.err = arch.save(ctx, snItem, pathname, oldNode, false)
+		entry.fn, entry.excluded, entry.err = arch.save(ctx, snItem, pathname, oldNode, resumedNodes, false)
 	}
 
 	// Every entry has to finish before this tree is queued: the tree saver must
@@ -549,7 +573,10 @@ func (arch *Archiver) allBlobsPresent(previous *data.Node) bool {
 //
 // explicit is true when this path was a backup target (tree leaf with Explicit
 // set); Excludes (`SelectByName` and `Select`) are skipped for that path only.
-func (arch *Archiver) save(ctx context.Context, snPath, target string, previous *data.Node, explicit bool) (fn futureNode, excluded bool, err error) {
+//
+// previous is the node in the parent snapshot, resumed holds the nodes stored
+// for this path by an interrupted backup.
+func (arch *Archiver) save(ctx context.Context, snPath, target string, previous *data.Node, resumed []*data.Node, explicit bool) (fn futureNode, excluded bool, err error) {
 	start := time.Now()
 
 	debug.Log("%v target %q, previous %v", snPath, target, previous)
@@ -643,6 +670,10 @@ func (arch *Archiver) save(ctx context.Context, snPath, target string, previous 
 			}
 		}
 
+		if fn, ok, err := arch.reuseResumedFile(snPath, target, meta, fi, previous, resumed, start); ok || err != nil {
+			return fn, false, err
+		}
+
 		// reopen file and do an fstat() on the open file to check it is still
 		// a file (and has not been exchanged for e.g. a symlink)
 		err := meta.MakeReadable()
@@ -672,6 +703,7 @@ func (arch *Archiver) save(ctx context.Context, snPath, target string, previous 
 			arch.trackItem(snPath, nil, nil, ItemStats{}, 0)
 		}, func(node *data.Node, stats ItemStats) {
 			arch.trackItem(snPath, previous, node, stats, time.Since(start))
+			arch.fileDone(snPath, node)
 		})
 
 	case fi.Mode.IsDir():
@@ -686,9 +718,10 @@ func (arch *Archiver) save(ctx context.Context, snPath, target string, previous 
 			return futureNode{}, false, err
 		}
 
-		fn, err = arch.saveDir(ctx, snPath, target, meta, oldSubtree,
+		fn, err = arch.saveDir(ctx, snPath, target, meta, oldSubtree, arch.resumedTrees(ctx, snPath, subtreeID(previous)),
 			func(node *data.Node, stats ItemStats) {
 				arch.trackItem(snItem, previous, node, stats, time.Since(start))
+				arch.dirDone(snPath, node)
 			})
 		if err != nil {
 			debug.Log("SaveDir for %v returned error: %v", snPath, err)
@@ -754,7 +787,7 @@ func join(elem ...string) string {
 
 // saveTree stores a Tree in the repo, returned is the tree. snPath is the path
 // within the current snapshot.
-func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, previous data.TreeNodeIterator, complete fileCompleteFunc) (futureNode, int, error) {
+func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, previous data.TreeNodeIterator, resumed []data.TreeNodeIterator, complete fileCompleteFunc) (futureNode, int, error) {
 
 	var node *data.Node
 	if snPath != "/" {
@@ -776,7 +809,7 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 	nodeNames := atree.NodeNames()
 	nodes := make([]futureNode, 0, len(nodeNames))
 
-	finder := data.NewTreeFinder(previous)
+	finder := newPreviousFinder(previous, resumed)
 	defer finder.Close()
 
 	// iterate over the nodes of atree in lexicographic (=deterministic) order
@@ -791,12 +824,12 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 		// this is a leaf node
 		if subatree.Leaf() {
 			pathname := join(snPath, name)
-			oldNode, err := finder.Find(name)
+			oldNode, resumedNodes, err := finder.Find(name)
 			err = arch.error(pathname, err)
 			if err != nil {
 				return futureNode{}, 0, err
 			}
-			fn, excluded, err := arch.save(ctx, pathname, subatree.Path, oldNode, subatree.Explicit)
+			fn, excluded, err := arch.save(ctx, pathname, subatree.Path, oldNode, resumedNodes, subatree.Explicit)
 
 			if err != nil {
 				err = arch.error(subatree.Path, err)
@@ -816,7 +849,7 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 		snItem := join(snPath, name) + "/"
 		start := time.Now()
 
-		oldNode, err := finder.Find(name)
+		oldNode, _, err := finder.Find(name)
 		err = arch.error(snItem, err)
 		if err != nil {
 			return futureNode{}, 0, err
@@ -830,8 +863,10 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 		}
 
 		// not a leaf node, archive subtree
-		fn, _, err := arch.saveTree(ctx, join(snPath, name), &subatree, oldSubtree, func(n *data.Node, is ItemStats) {
+		subPath := join(snPath, name)
+		fn, _, err := arch.saveTree(ctx, subPath, &subatree, oldSubtree, arch.resumedTrees(ctx, subPath, subtreeID(oldNode)), func(n *data.Node, is ItemStats) {
 			arch.trackItem(snItem, oldNode, n, is, time.Since(start))
+			arch.dirDone(subPath, n)
 		})
 		if err != nil {
 			err = arch.error(join(snPath, name), err)
@@ -986,16 +1021,24 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 
 	var rootTreeID restic.ID
 
+	var parentTree *restic.ID
+	if opts.ParentSnapshot != nil {
+		parentTree = opts.ParentSnapshot.Tree
+	}
+
 	err = arch.Repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
 		wg, wgCtx := errgroup.WithContext(ctx)
 		start := time.Now()
+		stopResumeTick := arch.startResumeTick(wgCtx, wg, uploader)
 
 		wg.Go(func() error {
+			defer stopResumeTick()
 			arch.runWorkers(wgCtx, wg, uploader)
 
 			debug.Log("starting snapshot")
-			fn, nodeCount, err := arch.saveTree(wgCtx, "/", atree, arch.loadParentTree(wgCtx, opts.ParentSnapshot), func(_ *data.Node, is ItemStats) {
+			fn, nodeCount, err := arch.saveTree(wgCtx, "/", atree, arch.loadParentTree(wgCtx, opts.ParentSnapshot), arch.resumedTrees(wgCtx, "/", parentTree), func(n *data.Node, is ItemStats) {
 				arch.trackItem("/", nil, nil, is, time.Since(start))
+				arch.dirDone("/", n)
 			})
 			if err != nil {
 				return err

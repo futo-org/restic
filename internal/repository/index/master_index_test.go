@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -754,4 +755,63 @@ func TestRewriteFullPacks(t *testing.T) {
 
 	rtest.Equals(t, []*pack.PackedBlob{blobA}, mi2.Lookup(blobA.Handle()))
 	rtest.Equals(t, []*pack.PackedBlob{blobB}, mi2.Lookup(blobB.Handle()))
+}
+
+type blockingIndexSaver struct {
+	restic.SaverUnpacked[restic.FileType]
+	saving  chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingIndexSaver) SaveUnpacked(ctx context.Context, t restic.FileType, buf []byte) (restic.ID, error) {
+	close(s.saving)
+	<-s.release
+	return s.SaverUnpacked.SaveUnpacked(ctx, t, buf)
+}
+
+func TestMasterIndexFlushWaitsForFullIndexSave(t *testing.T) {
+	originalFull := index.Full
+	defer func() {
+		index.Full = originalFull
+	}()
+	var full atomic.Bool
+	index.Full = func(*index.Index) bool { return full.Load() }
+
+	repo, unpacked, _ := repository.TestRepositoryWithVersion(t, restic.StableRepoVersion)
+	ctx := context.TODO()
+
+	blobA := pack.Blob{BlobHandle: restic.NewRandomBlobHandle(), Length: uint(crypto.CiphertextLength(10))}
+	blobB := pack.Blob{BlobHandle: restic.NewRandomBlobHandle(), Length: uint(crypto.CiphertextLength(10))}
+
+	mi := index.NewMasterIndex()
+	rtest.OK(t, mi.StorePack(ctx, restic.NewRandomID(), pack.Blobs{blobA}, unpacked))
+
+	full.Store(true)
+	saver := &blockingIndexSaver{SaverUnpacked: unpacked, saving: make(chan struct{}), release: make(chan struct{})}
+	stored := make(chan error, 1)
+	go func() {
+		stored <- mi.StorePack(ctx, restic.NewRandomID(), pack.Blobs{blobB}, saver)
+	}()
+	<-saver.saving
+
+	flushed := make(chan error, 1)
+	go func() {
+		flushed <- mi.Flush(ctx, unpacked)
+	}()
+	select {
+	case err := <-flushed:
+		t.Fatalf("Flush returned %v while a full index with an earlier pack was still being saved", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(saver.release)
+	rtest.OK(t, <-flushed)
+	rtest.OK(t, <-stored)
+
+	loaded := index.NewMasterIndex()
+	rtest.OK(t, loaded.Load(ctx, repo, restic.NoopCounter, nil))
+	for _, blob := range []pack.Blob{blobA, blobB} {
+		_, found := loaded.LookupSize(blob.BlobHandle)
+		rtest.Assert(t, found, "blob %v is missing from the saved index", blob.ID)
+	}
 }

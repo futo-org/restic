@@ -417,6 +417,25 @@ func TestBackupExclude(t *testing.T) {
 		"expected file %q not in first snapshot, but it's included", "passwords.txt")
 }
 
+// backupTargetPath returns the absolute path that restic backs up for target
+// when it runs in dir. It comes from the working directory, which resolves
+// symlinks such as macOS's /var and keeps Windows short names, so env.base
+// does not always match it.
+func backupTargetPath(t testing.TB, dir, target string) string {
+	back := rtest.Chdir(t, dir)
+	defer back()
+
+	wd, err := os.Getwd()
+	rtest.OK(t, err)
+	return filepath.Join(wd, target)
+}
+
+func scopedGlob(t testing.TB, path string, patterns ...string) string {
+	spec, err := json.Marshal(globScope{Paths: []string{path}, Patterns: patterns})
+	rtest.OK(t, err)
+	return string(spec)
+}
+
 func TestBackupExcludeScopedGlob(t *testing.T) {
 	env, cleanup := withTestEnvironment(t)
 	defer cleanup()
@@ -429,7 +448,7 @@ func TestBackupExcludeScopedGlob(t *testing.T) {
 		"photos/._a.jpg",
 		"photos/@eaDir/a.jpg/thumb.jpg",
 		"photos/Sub/RAW/b.cr2",
-		"photos/sub/archive.ZIP",
+		"photos/zips/archive.ZIP",
 		"photos/Trash/c.jpg",
 		"photos/#recycle/d.jpg",
 		"videos/raw/e.mov",
@@ -442,11 +461,10 @@ func TestBackupExcludeScopedGlob(t *testing.T) {
 		rtest.OK(t, os.WriteFile(fp, []byte(filename), 0o666))
 	}
 
-	photos := filepath.Join(datadir, "photos")
-	videos := filepath.Join(datadir, "videos")
+	target := backupTargetPath(t, env.base, "testdata")
 	opts := BackupOptions{ExcludeScopedGlobs: []string{
-		`{"paths":["` + photos + `"],"patterns":["**/@eaDir/**","**/._*","**/#recycle/**","**/raw/**","*.zip","**/trash"]}`,
-		`{"paths":["` + videos + `"],"patterns":["**/*.TMP"]}`,
+		scopedGlob(t, filepath.Join(target, "photos"), "**/@eaDir/**", "**/._*", "**/#recycle/**", "**/raw/**", "*.zip", "**/trash"),
+		scopedGlob(t, filepath.Join(target, "videos"), "**/*.TMP"),
 	}}
 	testRunBackup(t, filepath.Dir(env.testdata), []string{"testdata"}, opts, env.gopts)
 	_, snapshotID := lastSnapshot(map[string]struct{}{}, loadSnapshotMap(t, env.gopts))
@@ -454,7 +472,7 @@ func TestBackupExcludeScopedGlob(t *testing.T) {
 
 	for _, kept := range []string{
 		"/testdata/photos/a.jpg",
-		"/testdata/photos/sub",
+		"/testdata/photos/zips",
 		"/testdata/videos/raw/e.mov",
 		"/testdata/other/@eaDir/g.jpg",
 		"/testdata/other/h.zip",
@@ -467,7 +485,7 @@ func TestBackupExcludeScopedGlob(t *testing.T) {
 		"/testdata/photos/@eaDir/a.jpg",
 		"/testdata/photos/@eaDir/a.jpg/thumb.jpg",
 		"/testdata/photos/Sub/RAW/b.cr2",
-		"/testdata/photos/sub/archive.ZIP",
+		"/testdata/photos/zips/archive.ZIP",
 		"/testdata/photos/Trash",
 		"/testdata/photos/Trash/c.jpg",
 		"/testdata/photos/#recycle/d.jpg",
@@ -569,6 +587,7 @@ func TestBackupExcludeScopedGlobUnion(t *testing.T) {
 
 				testRunInit(t, env.gopts)
 				datadir := filepath.Join(env.base, "testdata")
+				target := backupTargetPath(t, env.base, "testdata")
 				for _, filename := range append(slices.Clone(test.kept), test.rejected...) {
 					fp := filepath.Join(datadir, filepath.FromSlash(filename))
 					rtest.OK(t, os.MkdirAll(filepath.Dir(fp), 0755))
@@ -580,7 +599,7 @@ func TestBackupExcludeScopedGlobUnion(t *testing.T) {
 				for _, scope := range test.scopes {
 					scope.Paths = slices.Clone(scope.Paths)
 					for i, path := range scope.Paths {
-						scope.Paths[i] = filepath.Join(datadir, filepath.FromSlash(path))
+						scope.Paths[i] = filepath.Join(target, filepath.FromSlash(path))
 					}
 
 					spec, err := json.Marshal(scope)
@@ -617,7 +636,7 @@ func TestBackupExcludeScopedGlobInvalid(t *testing.T) {
 		scope string
 		err   string
 	}{
-		{`{"paths":["/photos"],"patterns":["**/[z-a]"]}`, "--iexclude-scoped-glob: Invalid exclusion pattern '**/[z-a]': error parsing glob '**/[z-a]': invalid range; 'z' > 'a'"},
+		{scopedGlob(t, filepath.Join(env.base, "photos"), "**/[z-a]"), "--iexclude-scoped-glob: Invalid exclusion pattern '**/[z-a]': error parsing glob '**/[z-a]': invalid range; 'z' > 'a'"},
 		{`{"paths":["photos"],"patterns":["**/raw/**"]}`, `--iexclude-scoped-glob: path "photos" is not absolute`},
 		{`{"paths":`, "--iexclude-scoped-glob: unexpected end of JSON input"},
 	} {

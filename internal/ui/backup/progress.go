@@ -12,7 +12,7 @@ import (
 // A ProgressPrinter can print various progress messages.
 // It must be safe to call its methods from concurrent goroutines.
 type ProgressPrinter interface {
-	Update(total, processed Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64)
+	Update(total, processed, resumed Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64)
 	Error(item string, err error) error
 	ScannerError(item string, err error) error
 	CompleteItem(messageType string, item string, s archiver.ItemStats, d time.Duration)
@@ -38,9 +38,9 @@ type Progress struct {
 
 	scanStarted, scanFinished bool
 
-	currentFiles     map[string]struct{}
-	processed, total Counter
-	errors           uint
+	currentFiles              map[string]struct{}
+	processed, total, resumed Counter
+	errors                    uint
 
 	printer ProgressPrinter
 }
@@ -78,7 +78,7 @@ func newProgress(printer ProgressPrinter, interval time.Duration) *Progress {
 				}
 			}
 
-			p.printer.Update(p.total, p.processed, p.errors, p.currentFiles, p.start, secondsRemaining)
+			p.printer.Update(p.total, p.processed, p.resumed, p.errors, p.currentFiles, p.start, secondsRemaining)
 		}
 	})
 	return p
@@ -113,6 +113,14 @@ func (p *Progress) addProcessed(c Counter) {
 func (p *Progress) CompleteBlob(bytes uint64) {
 	p.mu.Lock()
 	p.addProcessed(Counter{Bytes: bytes})
+	p.mu.Unlock()
+}
+
+// ResumedFile is called for every file reused from an interrupted backup.
+func (p *Progress) ResumedFile(size uint64) {
+	p.mu.Lock()
+	p.resumed.Files++
+	p.resumed.Bytes += size
 	p.mu.Unlock()
 }
 
