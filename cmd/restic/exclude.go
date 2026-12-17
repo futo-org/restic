@@ -90,7 +90,7 @@ func rejectByScopedGlob(specs []string) (archiver.RejectByNameFunc, error) {
 				rejected := false
 				for path := item; ; path = filepath.Dir(path) {
 					for _, glob := range scope.globs {
-						if glob.Match(path) {
+						if glob.Match(filepath.ToSlash(path)) {
 							rejected = true
 							break
 						}
