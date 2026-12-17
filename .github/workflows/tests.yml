@@ -19,6 +19,7 @@ env:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         # list of jobs to run:
         include:
@@ -112,14 +113,14 @@ jobs:
           $seaweedVersion = "4.47"
           mkdir $Env:USERPROFILE/bin
           Invoke-WebRequest "https://github.com/seaweedfs/seaweedfs/releases/download/$seaweedVersion/windows_amd64.zip" -OutFile seaweedfs.zip
-          unzip seaweedfs.zip
+          Expand-Archive seaweedfs.zip -DestinationPath . -Force
           move weed.exe $Env:USERPROFILE/bin
           rm seaweedfs.zip
 
           echo "install rclone"
           Invoke-WebRequest https://downloads.rclone.org/rclone-current-windows-amd64.zip -OutFile rclone.zip
 
-          unzip rclone.zip
+          Expand-Archive rclone.zip -DestinationPath . -Force
           copy rclone*/rclone.exe $Env:USERPROFILE/bin
 
           # add $USERPROFILE/bin to path ($GOBIN was already added to the path by setup-go@v3)
@@ -133,11 +134,11 @@ jobs:
           # install exactly these versions of tar and the libraries, other combinations might not work!
 
           Invoke-WebRequest https://github.com/restic/test-assets/raw/master/tar-1.13-1-bin.zip -OutFile tar.zip
-          unzip tar.zip
+          Expand-Archive tar.zip -DestinationPath . -Force
           Invoke-WebRequest https://github.com/restic/test-assets/raw/master/libintl-0.11.5-2-bin.zip -OutFile libintl.zip
-          unzip libintl.zip
+          Expand-Archive libintl.zip -DestinationPath . -Force
           Invoke-WebRequest https://github.com/restic/test-assets/raw/master/libiconv-1.8-1-bin.zip -OutFile libiconv.zip
-          unzip libiconv.zip
+          Expand-Archive libiconv.zip -DestinationPath . -Force
 
           # add $USERPROFILE/tar/bin to path
           echo $Env:USERPROFILE\tar\bin >> $Env:GITHUB_PATH
@@ -202,7 +203,7 @@ jobs:
         # own repo, otherwise the secrets are not available
         # Skip for Dependabot pull requests as these are run without secrets
         # https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions#responding-to-events
-        if: ((github.repository == 'restic/restic' && github.event_name == 'push') || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor != 'dependabot[bot]') && matrix.test_cloud_backends
+        if: github.repository == 'restic/restic' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor != 'dependabot[bot]') && matrix.test_cloud_backends
 
       - name: Check changelog files with calens
         run: |
