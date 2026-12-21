@@ -157,6 +157,22 @@ func TestPackerManagerMergeKeepsHeaderEntriesLimit(t *testing.T) {
 	}
 }
 
+func TestPackerManagerDropsCompletedUploads(t *testing.T) {
+	pm := newPackerManager(crypto.NewRandomKey(), restic.TreeBlob, MinPackSize, defaultPackerCount, func(context.Context, restic.BlobType, *packer) error { return nil })
+	pm.trackQueued = true
+	pending := make(chan struct{})
+	test.OK(t, pm.queue(t.Context(), restic.TreeBlob, &packer{stored: pending}))
+	for range 1000 {
+		done := make(chan struct{})
+		test.OK(t, pm.queue(t.Context(), restic.TreeBlob, &packer{stored: done}))
+		close(done)
+	}
+	test.Assert(t, len(pm.queued) <= 2, "tracking %d uploads with only one outstanding", len(pm.queued))
+	_, stored, err := pm.TakePending()
+	test.OK(t, err)
+	test.Assert(t, len(stored) > 0 && stored[0] == pending, "dropped an upload still in flight")
+}
+
 func TestPackerManagerTakePendingReturnsQueuedPacks(t *testing.T) {
 	for _, track := range []bool{true, false} {
 		t.Run(fmt.Sprintf("trackQueued=%v", track), func(t *testing.T) {

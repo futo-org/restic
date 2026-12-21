@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/restic/restic/internal/backend"
@@ -78,8 +79,8 @@ func (r *packerManager) Flush(ctx context.Context) error {
 
 // TakePending hands over the partially filled packers without waiting for
 // them to fill up, merged where they fit into one pack. With trackQueued, it
-// also returns a channel for every packer queued for upload since the last
-// call, which is closed once that pack is stored.
+// also returns channels for outstanding uploads since the last call.
+// Each channel is closed once its pack is stored.
 func (r *packerManager) TakePending() (pending []*packer, queued []<-chan struct{}, err error) {
 	r.pm.Lock()
 	defer r.pm.Unlock()
@@ -92,6 +93,16 @@ func (r *packerManager) TakePending() (pending []*packer, queued []<-chan struct
 
 func (r *packerManager) queue(ctx context.Context, t restic.BlobType, p *packer) error {
 	if r.trackQueued {
+		// StorePack has already indexed completed uploads. Only outstanding
+		// packs can still delay a checkpoint, which may be hours away.
+		r.queued = slices.DeleteFunc(r.queued, func(stored <-chan struct{}) bool {
+			select {
+			case <-stored:
+				return true
+			default:
+				return false
+			}
+		})
 		r.queued = append(r.queued, p.stored)
 	}
 	return r.queueFn(ctx, t, p)

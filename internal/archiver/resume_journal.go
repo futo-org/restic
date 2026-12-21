@@ -167,11 +167,11 @@ func (j *ResumeJournal) load(index blobIndex) error {
 		_ = f.Close()
 		return err
 	}
-	kept := compactResumeRecords(scan.records, index)
+	kept, changed := compactResumeRecords(scan.records, index)
 	j.use(kept, index)
 
 	switch {
-	case scan.clean && len(kept) < len(scan.records):
+	case scan.clean && changed:
 		f, err = j.rewrite(f, kept)
 	case scan.clean:
 		err = f.Truncate(scan.lastGood)
@@ -215,7 +215,12 @@ func (j *ResumeJournal) rewrite(f *os.File, records []resumeRecord) (*os.File, e
 	}
 
 	for _, rec := range records {
-		if _, err := io.Copy(out, io.NewSectionReader(f, rec.offset, rec.length)); err != nil {
+		if rec.length == 0 {
+			enc := newResumeEncoder(resumeRecordFiles, rec.dir)
+			if _, err := out.Write(j.seal(append(enc.buf, rec.payload...))); err != nil {
+				return fail(err)
+			}
+		} else if _, err := io.Copy(out, io.NewSectionReader(f, rec.offset, rec.length)); err != nil {
 			return fail(err)
 		}
 	}
@@ -242,7 +247,7 @@ type resumeRecord struct {
 	tree    restic.ID
 	payload []byte
 
-	offset, length int64
+	offset, length int64 // length is zero for a batch rebuilt during compaction
 }
 
 type resumeScan struct {
@@ -355,9 +360,9 @@ func openResumeRecord(aead cipher.AEAD, sealed []byte) (resumeRecord, error) {
 }
 
 // compactResumeRecords keeps, per directory, the newest tree that is in the
-// index, the newest tree if it is newer and not in the index, and the file
-// batches written after the indexed tree.
-func compactResumeRecords(records []resumeRecord, index blobIndex) []resumeRecord {
+// index, a newer unindexed tree, and the latest version of each file
+// recorded after the indexed tree.
+func compactResumeRecords(records []resumeRecord, index blobIndex) ([]resumeRecord, bool) {
 	newestIndexed := make(map[string]int)
 	newest := make(map[string]int)
 	for i, rec := range records {
@@ -371,6 +376,7 @@ func compactResumeRecords(records []resumeRecord, index blobIndex) []resumeRecor
 	}
 
 	kept := make([]resumeRecord, 0, len(records))
+	batches := make(map[string][]int)
 	for i, rec := range records {
 		indexed, ok := newestIndexed[rec.dir]
 		if ok && i < indexed {
@@ -379,9 +385,54 @@ func compactResumeRecords(records []resumeRecord, index blobIndex) []resumeRecor
 		if rec.kind == resumeRecordDir && i != newest[rec.dir] && (!ok || i != indexed) {
 			continue
 		}
+		if rec.kind == resumeRecordFiles {
+			batches[rec.dir] = append(batches[rec.dir], len(kept))
+		}
 		kept = append(kept, rec)
 	}
-	return kept
+
+	// Work one directory at a time so only its names must be held in memory.
+	changed := len(kept) != len(records)
+	for _, offsets := range batches {
+		seen := make(map[string]bool)
+		for _, i := range slices.Backward(offsets) {
+			if kept[i].discardSupersededFiles(seen) {
+				changed = true
+			}
+		}
+	}
+	kept = slices.DeleteFunc(kept, func(rec resumeRecord) bool {
+		return rec.kind == resumeRecordFiles && rec.length == 0 && rec.payload == nil
+	})
+	return kept, changed
+}
+
+// discardSupersededFiles walks a batch from newest to oldest, keeping
+// the surviving nodes in their original order at the end of the slice.
+func (rec *resumeRecord) discardSupersededFiles(seen map[string]bool) bool {
+	nodes, err := decodeResumeFiles(rec.payload)
+	if err != nil {
+		return false
+	}
+	n := len(nodes)
+	for _, node := range slices.Backward(nodes) {
+		if !seen[node.Name] {
+			seen[node.Name] = true
+			n--
+			nodes[n] = node
+		}
+	}
+	if n == 0 {
+		return false
+	}
+	rec.length = 0
+	rec.payload = nil
+	if n < len(nodes) {
+		var enc resumeEncoder
+		enc.files(nodes[n:])
+		rec.payload = enc.buf
+	}
+	return true
 }
 
 func treeIndexed(index blobIndex, id restic.ID) bool {
@@ -611,11 +662,7 @@ func encodeFiles(dir string, nodes []*data.Node, save func(record []byte)) {
 	}
 }
 
-func (j *ResumeJournal) append(plaintext []byte) {
-	if j.broken || j.file == nil {
-		return
-	}
-
+func (j *ResumeJournal) seal(plaintext []byte) []byte {
 	nonce := make([]byte, j.aead.NonceSize())
 	_, _ = rand.Read(nonce)
 	record := make([]byte, 4, 4+len(nonce)+len(plaintext)+j.aead.Overhead())
@@ -623,6 +670,15 @@ func (j *ResumeJournal) append(plaintext []byte) {
 	record = j.aead.Seal(record, nonce, plaintext, nil)
 	binary.LittleEndian.PutUint32(record, uint32(len(record)-4))
 
+	return record
+}
+
+func (j *ResumeJournal) append(plaintext []byte) {
+	if j.broken || j.file == nil {
+		return
+	}
+
+	record := j.seal(plaintext)
 	end, err := j.file.Seek(0, io.SeekCurrent)
 	if err == nil {
 		_, err = j.file.Write(record)
