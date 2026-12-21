@@ -575,15 +575,19 @@ func TestBackupStopProcess(t *testing.T) {
 }
 
 // runProcess runs a backup in another process and returns its exit code and how
-// long it took to end once arrange, which is used like that of stop, stopped it.
-func (s *stopTest) runProcess(t *testing.T, stdout, stderr io.Writer, timeout time.Duration, arrange func(closeStdin func())) (time.Duration, int) {
+// long it took to end once arrange stopped it by signal or, for nil, stdin EOF.
+func (s *stopTest) runProcess(t *testing.T, stdout, stderr io.Writer, timeout time.Duration, sig os.Signal, arrange func(stop func())) (time.Duration, int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBackupStopProcess$")
+	flag := "--stop-on-stdin-close"
+	if sig != nil {
+		flag = "--graceful-stop"
+	}
 	cmd.Env = append(os.Environ(), "RESTIC_PASSWORD="+rtest.TestPassword, stopTestArgs+"="+strings.Join([]string{
 		"backup", "--json", "--repo", s.gopts.Repo, "--cache-dir", s.env.cache, "--pack-size", "4",
-		"--stop-on-stdin-close", "--stop-timeout", timeout.String(), s.env.testdata,
+		flag, "--stop-timeout", timeout.String(), s.env.testdata,
 	}, "\n"))
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	stdin, err := cmd.StdinPipe()
@@ -595,11 +599,20 @@ func (s *stopTest) runProcess(t *testing.T, stdout, stderr io.Writer, timeout ti
 	arrange(func() {
 		once.Do(func() {
 			stopped <- time.Now()
-			_ = stdin.Close()
+			if sig != nil {
+				if err := cmd.Process.Signal(sig); err != nil {
+					t.Errorf("sending %v: %v", sig, err)
+				}
+			} else {
+				_ = stdin.Close()
+			}
 		})
 	})
+	// Publish cmd.Process before a server hook can signal it.
+	err = cmd.Start()
 	s.server.mu.Unlock()
-	err = cmd.Run()
+	rtest.OK(t, err)
+	err = cmd.Wait()
 	ended := time.Now()
 	s.server.behaveNormally()
 	if len(stopped) == 0 {
@@ -615,7 +628,7 @@ func (s *stopTest) runProcess(t *testing.T, stdout, stderr io.Writer, timeout ti
 // everything but further full packs.
 func (s *stopTest) stopProcess(t *testing.T, stderr io.Writer, timeout time.Duration, hangs bool) time.Duration {
 	t.Helper()
-	took, code := s.runProcess(t, nil, stderr, timeout, func(closeStdin func()) {
+	took, code := s.runProcess(t, nil, stderr, timeout, nil, func(closeStdin func()) {
 		s.server.onStored = func(name string) {
 			if path.Dir(name) != "/data" {
 				return
