@@ -587,11 +587,11 @@ func TestFlushTreePacksSurvivesInterruption(t *testing.T) {
 	err := repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
 		_, _, _, err := uploader.SaveBlob(ctx, restic.TreeBlob, tree, restic.ID{}, false)
 		rtest.OK(t, err)
+		_, _, _, err = uploader.SaveBlob(ctx, restic.DataBlob, data, restic.ID{}, false)
+		rtest.OK(t, err)
 		rtest.OK(t, uploader.(interface {
 			FlushTreePacks(ctx context.Context) error
 		}).FlushTreePacks(ctx))
-		_, _, _, err = uploader.SaveBlob(ctx, restic.DataBlob, data, restic.ID{}, false)
-		rtest.OK(t, err)
 		return interrupted
 	})
 	rtest.Assert(t, errors.Is(err, interrupted), "unexpected error %v", err)

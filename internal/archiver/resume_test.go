@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/restic/chunker"
 	"github.com/restic/restic/internal/backend"
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/errors"
@@ -716,6 +718,56 @@ func TestInterruptedChangedFileInFinishedDir(t *testing.T) {
 			e.checkSnapshot(sn, summary, nil)
 		})
 	}
+}
+
+func TestInterruptedMissingLaterChunk(t *testing.T) {
+	content := string(rtest.Random(42, chunker.MaxSize+1))
+	e := newInterruptTest(t, TestDir{"flat": TestDir{"large": TestFile{Content: content}, "stop": TestFile{Content: "stop"}}}, 1)
+
+	// Finish one pack per chunk so removing the last leaves the first indexed.
+	chunks := chunker.New(strings.NewReader(content), e.repo.Config().ChunkerPolynomial)
+	buf := make([]byte, chunker.MaxSize)
+	for {
+		chunk, err := chunks.Next(buf)
+		if err == io.EOF {
+			break
+		}
+		rtest.OK(t, err)
+		rtest.OK(t, e.repo.WithBlobUploader(e.ctx, func(ctx context.Context, up restic.BlobSaverWithAsync) error {
+			_, _, _, err := up.SaveBlob(ctx, restic.DataBlob, chunk.Data, restic.ID{}, false)
+			return err
+		}))
+	}
+	var tick interruptOnce
+	e.interrupt(e.repo, nil, func(run *interruptRun, name string) error {
+		if name != "flat/stop" {
+			return nil
+		}
+		if err := run.tickOnce(&tick, "large file completed", func() bool { return run.pending("/flat")["large"] }); err != nil {
+			return err
+		}
+		return run.kill()
+	})
+	repo := e.reopen()
+	j := e.openJournal(repo)
+	files := j.takeFiles("/flat")
+	rtest.OK(t, j.Close())
+	rtest.Equals(t, 1, len(files))
+	ids := files[0].Content
+	rtest.Assert(t, len(ids) > 1, "fixture must span multiple blobs")
+	first := restic.BlobHandle{Type: restic.DataBlob, ID: ids[0]}
+	last := restic.BlobHandle{Type: restic.DataBlob, ID: ids[len(ids)-1]}
+	packs := repo.LookupBlob(last)
+	rtest.Equals(t, 1, len(packs))
+	rtest.OK(t, e.be.Remove(e.ctx, backend.Handle{Type: backend.PackFile, Name: packs[0].PackID().String()}))
+	rtest.OK(t, repository.RepairIndex(e.ctx, repository.TestOpenBackend(t, e.be), repository.RepairIndexOptions{}, restic.NewNoopPrinter()))
+	repo = e.reopen()
+	rtest.Equals(t, 1, len(repo.LookupBlob(first)))
+	rtest.Equals(t, 0, len(repo.LookupBlob(last)))
+	sn, summary, reads := e.resume(repo, e.openJournal(repo), nil)
+	e.checkReads(reads, everyFile)
+	e.checkResumed(summary, func(string) bool { return false })
+	e.checkSnapshot(sn, summary, nil)
 }
 
 func TestInterruptedLostTreePack(t *testing.T) {

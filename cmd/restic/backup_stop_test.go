@@ -49,27 +49,29 @@ func (w heldWriter) Write(p []byte) (int, error) {
 }
 
 func TestCleanupHandlerStopsBeforeWriting(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stopped := make(chan struct{})
+		defer stopOnFirstSignal(func() { close(stopped) })()
 
-	stopped := make(chan struct{})
-	restore := stopOnFirstSignal(func() { close(stopped) })
-	defer restore()
+		stderr := heldWriter{release: make(chan struct{})}
+		defer close(stderr.release)
+		signals := make(chan os.Signal, 1)
+		go cleanupHandler(signals, cancel, stderr)
 
-	stderr := heldWriter{release: make(chan struct{})}
-	signals := make(chan os.Signal, 1)
-	go cleanupHandler(signals, cancel, stderr)
-
-	signals <- syscall.SIGTERM
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the stop waits for stderr")
-	}
-	close(stderr.release)
-
-	signals <- syscall.SIGTERM
-	<-ctx.Done()
+		signals <- syscall.SIGTERM
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("the stop waits for stderr")
+		}
+		rtest.OK(t, ctx.Err())
+		signals <- syscall.SIGINT
+		synctest.Wait()
+		rtest.Equals(t, context.Canceled, ctx.Err(), "the second signal waits for stderr")
+	})
 }
 
 func TestCleanupHandlerCancelsOnceRestored(t *testing.T) {
@@ -165,8 +167,8 @@ func TestBoundStopPhases(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				requested := time.Now().Add(stopAfter)
-				stop := make(chan struct{})
-				time.AfterFunc(stopAfter, func() { close(stop) })
+				stop := newBackupStop()
+				time.AfterFunc(stopAfter, stop.request)
 
 				var ran []string
 				phase := func(name string) func() {
@@ -188,10 +190,31 @@ func TestBoundStopPhases(t *testing.T) {
 	}
 }
 
+func TestBoundFinishKeepsStopDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 15 * time.Second
+		stop := newBackupStop()
+		finish := boundStop(stop, timeout, stopPhases{
+			abandonUploads: func() {},
+			cancel:         func() {},
+			exit:           func() { t.Error("timed out before the snapshot was saved") },
+		})
+		requested := time.Now()
+		stop.request()
+		time.Sleep(14 * time.Second)
+		finish()
+
+		// Only one second remains for the summary and unlock.
+		exited := make(chan time.Duration, 1)
+		boundFinish(stop, timeout, func() { exited <- time.Since(requested) })
+		rtest.Equals(t, timeout, <-exited)
+	})
+}
+
 func TestBoundStopFinishWaitsForExit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		stop := make(chan struct{})
-		close(stop)
+		stop := newBackupStop()
+		stop.request()
 		exiting, exited := make(chan struct{}), false
 		finish := boundStop(stop, time.Second, stopPhases{
 			abandonUploads: func() {},

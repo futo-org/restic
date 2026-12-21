@@ -39,10 +39,20 @@ func stopOnFirstSignal(stop func()) func() {
 func cleanupHandler(c <-chan os.Signal, cancel context.CancelFunc, stderr io.Writer) {
 	s := <-c
 	if stop := stopOnSignal.Swap(nil); stop != nil {
-		debug.Log("signal %v received, stopping", s)
 		(*stop)()
+		// Keep writes to stderr sequential, but allow a second signal to
+		// cancel the backup even while the first message blocks on a pipe.
+		next := make(chan os.Signal, 1)
+		go func() {
+			sig := <-c
+			cancel()
+			next <- sig
+		}()
+		debug.Log("signal %v received, stopping", s)
 		_, _ = fmt.Fprintf(stderr, "\rsignal %v received, stopping and saving progress, send it again to cancel \n", s)
-		s = <-c
+		s = <-next
+	} else {
+		cancel()
 	}
 	debug.Log("signal %v received, cleaning up", s)
 	// ignore error as there's no good way to handle it
@@ -53,8 +63,6 @@ func cleanupHandler(c <-chan os.Signal, cancel context.CancelFunc, stderr io.Wri
 		_, _ = stderr.Write([]byte(debug.DumpStacktrace()))
 		_, _ = stderr.Write([]byte("\n--- STACKTRACE END ---\n"))
 	}
-
-	cancel()
 }
 
 // Exit terminates the process with the given exit code.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/restic/restic/internal/debug"
@@ -42,17 +43,37 @@ func checkStopInput(input io.Reader) error {
 
 var errStopTimedOut = errors.New("--stop-timeout ran out before its progress was saved")
 
+// Both the backup and its final cleanup share a deadline, even if a
+// snapshot finishes while the backup is stopping.
+type backupStop struct {
+	once      sync.Once
+	done      chan struct{}
+	requested time.Time // published by closing done
+}
+
+func newBackupStop() *backupStop {
+	return &backupStop{done: make(chan struct{})}
+}
+
+func (s *backupStop) request() {
+	s.once.Do(func() {
+		s.requested = time.Now()
+		ignoreBrokenPipe()
+		close(s.done)
+	})
+}
+
 // stopPhases end a stopped backup step by step. Each phase only runs if the
 // backup did not end because of the previous one.
 type stopPhases struct {
 	abandonUploads, cancel, exit func()
 }
 
-// boundStop makes a backup end within timeout once stop is closed. The uploads
+// boundStop makes a backup end within timeout once a stop is requested. The uploads
 // get a third of it, which leaves most of the rest to save the index and a
 // sixth to remove the lock. No phase runs after the returned function returned,
 // which never happens while the exit phase ends the process.
-func boundStop(stop <-chan struct{}, timeout time.Duration, phases stopPhases) (finish func()) {
+func boundStop(stop *backupStop, timeout time.Duration, phases stopPhases) (finish func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -65,9 +86,9 @@ func boundStop(stop <-chan struct{}, timeout time.Duration, phases stopPhases) (
 	}
 }
 
-func runStopPhases(ctx context.Context, stop <-chan struct{}, timeout time.Duration, phases stopPhases) {
+func runStopPhases(ctx context.Context, stop *backupStop, timeout time.Duration, phases stopPhases) {
 	select {
-	case <-stop:
+	case <-stop.done:
 	case <-ctx.Done():
 		return
 	}
@@ -75,7 +96,6 @@ func runStopPhases(ctx context.Context, stop <-chan struct{}, timeout time.Durat
 		return
 	}
 
-	requested := time.Now()
 	for _, phase := range []struct {
 		after time.Duration
 		run   func()
@@ -85,7 +105,7 @@ func runStopPhases(ctx context.Context, stop <-chan struct{}, timeout time.Durat
 		{timeout, phases.exit},
 	} {
 		select {
-		case <-time.After(time.Until(requested.Add(phase.after))):
+		case <-time.After(time.Until(stop.requested.Add(phase.after))):
 		case <-ctx.Done():
 		}
 		if ctx.Err() != nil {
@@ -96,16 +116,16 @@ func runStopPhases(ctx context.Context, stop <-chan struct{}, timeout time.Durat
 	}
 }
 
-// boundFinish gives a backup that finished although it was stopped another
-// timeout to end, then calls exit: the parent process may no longer read the
-// summary, or the backend may not answer when the lock is removed.
-func boundFinish(stop <-chan struct{}, timeout time.Duration, exit func()) {
+// boundFinish keeps the original deadline but preserves the snapshot's
+// exit code if the parent stops reading the summary or unlocking hangs.
+// A first stop during cleanup starts the same timeout.
+func boundFinish(stop *backupStop, timeout time.Duration, exit func()) {
 	if timeout == 0 {
 		return
 	}
 	go func() {
-		<-stop
-		time.Sleep(timeout)
+		<-stop.done
+		time.Sleep(time.Until(stop.requested.Add(timeout)))
 		debug.Log("finished backup still running %v after it was stopped", timeout)
 		exit()
 	}()

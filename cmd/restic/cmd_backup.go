@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -601,25 +600,7 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		}
 	}
 
-	success := true
-	targets, err := collectTargets(opts, args, printer.E, term.InputRaw())
-	if err != nil {
-		if errors.Is(err, ErrInvalidSourceData) {
-			success = false
-		} else {
-			return err
-		}
-	}
-
-	stop := make(chan struct{})
-	var stopOnce sync.Once
-	requestStop := func() {
-		stopOnce.Do(func() {
-			ignoreBrokenPipe()
-			close(stop)
-		})
-	}
-
+	stop := newBackupStop()
 	ctx, cancelStopped := context.WithCancelCause(ctx)
 	defer cancelStopped(nil)
 	stopCtx := ctx
@@ -632,9 +613,22 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		exit:           func() { exitStopTimedOut(gopts) },
 	})
 	defer finishStop()
+	if opts.GracefulStop {
+		defer stopOnFirstSignal(stop.request)()
+	}
 	if opts.StopOnStdinClose {
 		ignoreBrokenPipe()
-		stopOnInputClose(term.InputRaw(), requestStop)
+		stopOnInputClose(term.InputRaw(), stop.request)
+	}
+
+	success := true
+	targets, err := collectTargets(opts, args, printer.E, term.InputRaw())
+	if err != nil {
+		if errors.Is(err, ErrInvalidSourceData) {
+			success = false
+		} else {
+			return err
+		}
 	}
 
 	timeStamp := time.Now()
@@ -817,18 +811,13 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		ParentSnapshot:  parentSnapshot,
 		ProgramVersion:  "restic " + global.Version,
 		SkipIfUnchanged: opts.SkipIfUnchanged,
-		Stop:            stop,
+		Stop:            stop.done,
 	}
 
 	if !gopts.JSON {
 		printer.V("start backup on %v", targets)
 	}
-	restoreSignals := func() {}
-	if opts.GracefulStop {
-		restoreSignals = stopOnFirstSignal(requestStop)
-	}
 	_, id, summary, err := arch.Snapshot(ctx, targets, snapshotOpts)
-	restoreSignals()
 	if err == nil {
 		// a slow unlock must not turn a finished backup into a stopped one
 		finishStop()

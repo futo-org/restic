@@ -610,6 +610,34 @@ func TestResumeJournalLargeFilesRecords(t *testing.T) {
 	})
 }
 
+func TestResumeJournalCompactsRepeatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	aead := testResumeAEAD(t, 1)
+	index := newTestTreeIndex()
+	j := openTestResumeJournal(t, dir, aead, index)
+	stable := testResumeNode("stable", 1)
+	recordResumeFiles(j, "/other", testResumeNode("changing", 1))
+	recordResumeFiles(j, "/open", stable, testResumeNode("changing", 1))
+	j.flushFiles()
+	rtest.OK(t, j.Close())
+	initial := len(readTestResumeJournal(t, dir))
+	for attempt := uint64(2); attempt <= 32; attempt++ {
+		node := testResumeNode("changing", attempt)
+		j = openTestResumeJournal(t, dir, aead, index)
+		recordResumeFiles(j, "/open", node)
+		j.flushFiles()
+		rtest.OK(t, j.Close())
+
+		j = openTestResumeJournal(t, dir, aead, index)
+		rtest.Equals(t, describeResumeNodes([]*data.Node{node, stable}), describeResumeNodes(j.takeFiles("/open")))
+		rtest.Equals(t, describeResumeNodes([]*data.Node{testResumeNode("changing", 1)}), describeResumeNodes(j.takeFiles("/other")))
+		rtest.OK(t, j.Close())
+		records := readTestResumeRecords(t, dir, aead)
+		rtest.Equals(t, []string{resumeFilesRecord("/open", "stable"), resumeFilesRecord("/other", "changing"), resumeFilesRecord("/open", "changing")}, describeResumeRecords(t, records))
+		rtest.Assert(t, len(readTestResumeJournal(t, dir)) < 2*initial, "journal grew with the number of attempts")
+	}
+}
+
 func TestResumeJournalCompaction(t *testing.T) {
 	treeA1, treeA2, treeA3 := testResumeTree("a1"), testResumeTree("a2"), testResumeTree("a3")
 	treeB, treeC, treeD0, treeD1 := testResumeTree("b"), testResumeTree("c"), testResumeTree("d0"), testResumeTree("d1")
