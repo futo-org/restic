@@ -12,6 +12,7 @@ import (
 	"github.com/restic/restic/internal/restic"
 	"github.com/restic/restic/internal/ui"
 	"github.com/restic/restic/internal/ui/progress"
+	"github.com/restic/restic/internal/walker"
 	"github.com/spf13/cobra"
 )
 
@@ -112,7 +113,13 @@ func runRecover(ctx context.Context, gopts global.Options, term ui.Terminal) err
 	bar.Done()
 
 	printer.P("load snapshots\n")
-	err = data.ForAllSnapshots(ctx, snapshotLister, repo, nil, func(_ restic.ID, sn *data.Snapshot, _ error) error {
+	err = data.ForAllSnapshots(ctx, snapshotLister, repo, nil, func(_ restic.ID, sn *data.Snapshot, err error) error {
+		if err != nil {
+			return err
+		}
+		if sn.Tree == nil {
+			return errors.New("snapshot has no tree")
+		}
 		trees[*sn.Tree] = true
 		return nil
 	})
@@ -124,6 +131,25 @@ func runRecover(ctx context.Context, gopts global.Options, term ui.Terminal) err
 	roots := restic.NewIDSet()
 	for id, seen := range trees {
 		if !seen {
+			// An interrupted backup may have persisted a directory before its file data.
+			err := walker.Walk(ctx, repo, id, walker.WalkVisitor{ProcessNode: func(_ restic.ID, path string, node *data.Node, err error) error {
+				if err != nil || node == nil {
+					return err
+				}
+				for _, chunk := range node.Content {
+					if _, ok := repo.LookupBlobSize(restic.BlobHandle{Type: restic.DataBlob, ID: chunk}); !ok {
+						return errors.Errorf("%s references missing data %v", path, chunk)
+					}
+				}
+				return nil
+			}})
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				printer.E("skipping incomplete root %v: %v\n", id.Str(), err)
+				continue
+			}
 			printer.V("found root tree %v\n", id.Str())
 			roots.Insert(id)
 		}
