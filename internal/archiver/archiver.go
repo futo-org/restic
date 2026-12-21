@@ -78,10 +78,12 @@ type toNoder interface {
 }
 
 type archiverRepo interface {
+	restic.ListerLoaderUnpacked
 	restic.Loader
 	restic.WithBlobUploader
 	restic.SaverUnpacked[restic.WriteableFileType]
 
+	LookupBlob(bh restic.BlobHandle) []restic.PackBlob
 	ChunkerFactory() restic.ChunkerFactory
 }
 
@@ -276,7 +278,7 @@ func (arch *Archiver) error(item string, err error) error {
 		return err
 	}
 
-	if err == context.Canceled {
+	if errors.Is(err, context.Canceled) {
 		return err
 	}
 
@@ -366,6 +368,9 @@ func (arch *Archiver) loadSubtree(ctx context.Context, node *data.Node) (data.Tr
 	tree, err := data.LoadTree(ctx, arch.Repo, *node.Subtree)
 	if err != nil {
 		debug.Log("unable to load tree %v: %v", node.Subtree.Str(), err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		// a tree in the repository is not readable -> warn the user
 		return nil, arch.wrapLoadTreeError(*node.Subtree, err)
 	}
@@ -546,6 +551,9 @@ func (fn *futureNode) take(ctx context.Context) futureNodeResult {
 			return res
 		}
 	case <-ctx.Done():
+		return futureNodeResult{err: ctx.Err()}
+	}
+	if ctx.Err() != nil {
 		return futureNodeResult{err: ctx.Err()}
 	}
 	return futureNodeResult{err: errors.Errorf("no result")}
@@ -961,6 +969,14 @@ type SnapshotOptions struct {
 	ProgramVersion string
 	// SkipIfUnchanged omits the snapshot creation if it is identical to the parent snapshot.
 	SkipIfUnchanged bool
+	// Stop, once closed, ends the backup early without a snapshot. The data
+	// saved so far is kept in the repository and the resume journal, and
+	// Snapshot returns restic.ErrStopped. A failure that ends the archiver
+	// while it stops is returned instead, but the errors of items the stop
+	// abandoned are not reported. A stop after the root tree was saved is
+	// ignored and the snapshot is created, unless the repository abandons its
+	// uploads before all of them are stored.
+	Stop <-chan struct{}
 }
 
 // loadParentTree loads a tree referenced by snapshot id. If id is null, nil is returned.
@@ -978,14 +994,16 @@ func (arch *Archiver) loadParentTree(ctx context.Context, sn *data.Snapshot) dat
 	tree, err := data.LoadTree(ctx, arch.Repo, *sn.Tree)
 	if err != nil {
 		debug.Log("unable to load tree %v: %v", *sn.Tree, err)
-		_ = arch.error("/", arch.wrapLoadTreeError(*sn.Tree, err))
+		if ctx.Err() == nil {
+			_ = arch.error("/", arch.wrapLoadTreeError(*sn.Tree, err))
+		}
 		return nil
 	}
 	return tree
 }
 
 // runWorkers starts the worker pools, which are stopped when the context is cancelled.
-func (arch *Archiver) runWorkers(ctx context.Context, wg *errgroup.Group, uploader restic.BlobSaverAsync) {
+func (arch *Archiver) runWorkers(ctx context.Context, wg workerGroup, uploader restic.BlobSaverAsync) {
 	arch.fileSaver = newFileSaver(ctx, wg,
 		uploader,
 		arch.Repo.ChunkerFactory(),
@@ -1001,6 +1019,21 @@ func (arch *Archiver) stopWorkers() {
 	arch.treeSaver.TriggerShutdown()
 	arch.fileSaver = nil
 	arch.treeSaver = nil
+}
+
+// snapshotCheckTimeout is short because a cancelled backup still has to remove
+// its lock.
+const snapshotCheckTimeout = 1 * time.Second
+
+// snapshotStored reports whether the backend stored a snapshot although ctx
+// was cancelled before the backend confirmed it.
+func (arch *Archiver) snapshotStored(ctx context.Context, id restic.ID) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotCheckTimeout)
+	defer cancel()
+
+	_, err := arch.Repo.LoadUnpacked(ctx, restic.SnapshotFile, id)
+	debug.Log("cancelled while saving snapshot %v, load error: %v", id, err)
+	return err == nil
 }
 
 // Snapshot saves several targets and returns a snapshot.
@@ -1027,13 +1060,19 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 	}
 
 	err = arch.Repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
-		wg, wgCtx := errgroup.WithContext(ctx)
+		archCtx, cancelArch := context.WithCancelCause(ctx)
+		defer cancelArch(nil)
+		watchStop(archCtx, opts.Stop, cancelArch)
+
+		group, wgCtx := errgroup.WithContext(archCtx)
+		wg := &archiverGroup{Group: group}
+		saver := newStopSafeUploader(ctx, wgCtx, uploader)
 		start := time.Now()
-		stopResumeTick := arch.startResumeTick(wgCtx, wg, uploader)
+		stopResumeTick := arch.startResumeTick(wgCtx, ctx, wg, uploader)
 
 		wg.Go(func() error {
 			defer stopResumeTick()
-			arch.runWorkers(wgCtx, wg, uploader)
+			arch.runWorkers(wgCtx, wg, saver)
 
 			debug.Log("starting snapshot")
 			fn, nodeCount, err := arch.saveTree(wgCtx, "/", atree, arch.loadParentTree(wgCtx, opts.ParentSnapshot), arch.resumedTrees(wgCtx, "/", parentTree), func(n *data.Node, is ItemStats) {
@@ -1065,6 +1104,14 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 		err = wg.Wait()
 		debug.Log("err is %v", err)
 
+		if err != nil && stopRequested(archCtx) && ctx.Err() == nil {
+			if failure := wg.firstFailure(); failure != nil {
+				debug.Log("failed while stopping: %v", failure)
+				return failure
+			}
+			debug.Log("stopped, keeping the progress")
+			return arch.keepProgress(saver)
+		}
 		if err != nil {
 			debug.Log("error while saving tree: %v", err)
 			return err
@@ -1072,6 +1119,10 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 		return nil
 	})
 	if err != nil {
+		if arch.Resume != nil && isClosed(opts.Stop) {
+			// keepProgress does not run if the stop came after the root tree was saved
+			arch.Resume.keepFiles()
+		}
 		return nil, restic.ID{}, nil, err
 	}
 
@@ -1114,7 +1165,7 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 	}
 
 	id, err := data.SaveSnapshot(ctx, arch.Repo, sn)
-	if err != nil {
+	if err != nil && (ctx.Err() == nil || !arch.snapshotStored(ctx, id)) {
 		return nil, restic.ID{}, nil, err
 	}
 

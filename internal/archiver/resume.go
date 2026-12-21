@@ -8,9 +8,9 @@ import (
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/debug"
+	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/restic"
-	"golang.org/x/sync/errgroup"
 )
 
 type treePackFlusher interface {
@@ -159,10 +159,17 @@ func (arch *Archiver) dirDone(snPath string, node *data.Node) {
 	}
 }
 
+// treeStored reports whether a tree is in a pack. A tree can be known before
+// that, while another directory with the same content is saving it.
+func (arch *Archiver) treeStored(id restic.ID) bool {
+	return len(arch.Repo.LookupBlob(restic.BlobHandle{Type: restic.TreeBlob, ID: id})) > 0
+}
+
 // startResumeTick persists the progress of the backup every ResumeInterval
-// until the returned function is called. Stopping lets a running tick finish,
-// because cancelling its upload would fail the backup.
-func (arch *Archiver) startResumeTick(ctx context.Context, wg *errgroup.Group, uploader restic.BlobSaverWithAsync) func() {
+// until the returned function is called or ctx is cancelled. A running tick
+// uploads with uploadCtx and finishes, because cancelling its upload would
+// fail the backup.
+func (arch *Archiver) startResumeTick(ctx, uploadCtx context.Context, wg workerGroup, uploader restic.BlobSaverWithAsync) func() {
 	if arch.Resume == nil {
 		return func() {}
 	}
@@ -177,6 +184,7 @@ func (arch *Archiver) startResumeTick(ctx context.Context, wg *errgroup.Group, u
 			if err := flusher.FlushTreePacks(ctx); err != nil {
 				return fmt.Errorf("saving the progress of the backup: %w", err)
 			}
+			arch.Resume.dropHeld(arch.treeStored)
 		}
 		arch.Resume.flushFiles()
 		return nil
@@ -196,7 +204,14 @@ func (arch *Archiver) startResumeTick(ctx context.Context, wg *errgroup.Group, u
 			case <-ticker.C:
 			}
 
-			if err := arch.persistProgress(ctx); err != nil {
+			err := arch.persistProgress(uploadCtx)
+			if errors.Is(err, restic.ErrStopped) {
+				// The repository abandoned its uploads. This error could reach the
+				// archiver before the stop does and cancel the blobs being saved.
+				debug.Log("no longer saving the progress: %v", err)
+				return nil
+			}
+			if err != nil {
 				return err
 			}
 		}

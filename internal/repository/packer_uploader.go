@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 
+	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/restic"
 	"golang.org/x/sync/errgroup"
 )
@@ -35,7 +36,7 @@ func newPackerUploader(ctx context.Context, wg *errgroup.Group, repo savePacker,
 						return nil
 					}
 					err := repo.savePacker(ctx, t.tpe, t.packer)
-					if err != nil {
+					if err != nil && !errors.Is(err, errUploadAbandoned) {
 						return err
 					}
 				case <-ctx.Done():

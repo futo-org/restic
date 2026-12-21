@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +40,9 @@ type lockHandle struct {
 	Lock
 	repo   restic.Unpacked[restic.FileType]
 	lockID *restic.ID
+	// unconfirmed are lock files that could not be created, but that the
+	// backend may have stored before it failed
+	unconfirmed restic.IDs
 }
 
 // alreadyLockedError is returned when newLock is unable to acquire the desired lock.
@@ -124,6 +128,12 @@ func newLock(ctx context.Context, repo restic.Unpacked[restic.FileType], exclusi
 
 	lockID, err := lock.createLock(ctx)
 	if err != nil {
+		// a backend that failed on its own would be retried for 15 more minutes
+		if ctx.Err() != nil {
+			ctx, cancel := delayedCancelContext(ctx, createCancelDelay)
+			defer cancel()
+			_ = repo.RemoveUnpacked(ctx, restic.LockFile, lockID)
+		}
 		return nil, err
 	}
 
@@ -221,12 +231,7 @@ func cancelableDelay(ctx context.Context, delay time.Duration) error {
 
 // createLock acquires the lock by creating a file in the repository.
 func (l *lockHandle) createLock(ctx context.Context) (restic.ID, error) {
-	id, err := restic.SaveJSONUnpacked(ctx, l.repo, restic.LockFile, &l.Lock)
-	if err != nil {
-		return restic.ID{}, err
-	}
-
-	return id, nil
+	return restic.SaveJSONUnpacked(ctx, l.repo, restic.LockFile, &l.Lock)
 }
 
 // unlock removes the lock from the repository.
@@ -238,7 +243,29 @@ func (l *lockHandle) unlock(ctx context.Context) error {
 	ctx, cancel := delayedCancelContext(ctx, unlockCancelDelay)
 	defer cancel()
 
-	return l.repo.RemoveUnpacked(ctx, restic.LockFile, *l.lockID)
+	err := l.repo.RemoveUnpacked(ctx, restic.LockFile, *l.lockID)
+	if uerr := l.removeUnconfirmed(ctx); err == nil {
+		err = uerr
+	}
+	return err
+}
+
+func (l *lockHandle) removeUnconfirmed(ctx context.Context) error {
+	if len(l.unconfirmed) == 0 {
+		return nil
+	}
+
+	var stored restic.IDs
+	err := l.repo.List(ctx, restic.LockFile, func(id restic.ID, _ int64) error {
+		if slices.Contains(l.unconfirmed, id) {
+			stored = append(stored, id)
+		}
+		return nil
+	})
+	for _, id := range stored {
+		err = errors.Join(err, l.repo.RemoveUnpacked(ctx, restic.LockFile, id))
+	}
+	return err
 }
 
 var staleLockTimeout = 30 * time.Minute
@@ -310,7 +337,11 @@ func (l *lockHandle) refresh(ctx context.Context) error {
 
 func (l *lockHandle) createReplacementLock(ctx context.Context) (restic.ID, error) {
 	l.Time = time.Now()
-	return l.createLock(ctx)
+	id, err := l.createLock(ctx)
+	if err != nil {
+		l.unconfirmed = append(l.unconfirmed, id)
+	}
+	return id, err
 }
 
 func (l *lockHandle) adoptReplacementLock(ctx context.Context, id restic.ID) error {

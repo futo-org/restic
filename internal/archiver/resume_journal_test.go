@@ -1323,3 +1323,156 @@ func TestResumeJournalStatsCountsFilesOnce(t *testing.T) {
 	rtest.Equals(t, []string{"f", "g"}, resumeNodeNames(j.takeFiles("/d")))
 	rtest.OK(t, j.Close())
 }
+
+func TestResumeJournalStopsRecordingAfterWriteFailure(t *testing.T) {
+	j := openTestResumeJournal(t, rtest.TempDir(t), testResumeAEAD(t, 1), newTestTreeIndex())
+	rtest.Assert(t, j.Recording(), "a new journal does not record")
+
+	rtest.OK(t, j.file.Close())
+	j.dirDone("/dir", testResumeTree("dir"))
+	rtest.Assert(t, !j.Recording(), "the journal still records after a failed write")
+	_ = j.Close()
+}
+
+func TestResumeJournalHeldDirs(t *testing.T) {
+	tree1, tree2, tree3, treeOpen := testResumeTree("1"), testResumeTree("2"), testResumeTree("3"), testResumeTree("open")
+	finishDirs := func(j *ResumeJournal) {
+		recordResumeFiles(j, "/1", testResumeNode("a", 1), testResumeNode("b", 2))
+		j.dirDone("/1", tree1)
+		recordResumeFiles(j, "/2", testResumeNode("c", 3))
+		j.dirDone("/2", tree2)
+	}
+	finished := []string{resumeDirRecord("/1", tree1), resumeDirRecord("/2", tree2)}
+	kept := []string{
+		resumeFilesRecord("/1", "a,b"),
+		resumeDirRecord("/1", tree1),
+		resumeFilesRecord("/2", "c"),
+		resumeDirRecord("/2", tree2),
+	}
+
+	for _, test := range []struct {
+		name string
+		run  func(j *ResumeJournal)
+		want []string
+	}{
+		{"killed", finishDirs, finished},
+		{"stopped", func(j *ResumeJournal) {
+			finishDirs(j)
+			j.keepFiles()
+			j.keepFiles()
+		}, append(slices.Clone(finished), kept...)},
+		{"stopped after the trees were stored", func(j *ResumeJournal) {
+			finishDirs(j)
+			j.dropHeld(func(restic.ID) bool { return true })
+			j.keepFiles()
+		}, finished},
+		{"stopped after one of the trees was stored", func(j *ResumeJournal) {
+			finishDirs(j)
+			j.dropHeld(tree1.Equal)
+			j.keepFiles()
+		}, append(slices.Clone(finished), kept[2:]...)},
+		{"files that are recorded anyway", func(j *ResumeJournal) {
+			recordResumeFiles(j, "/open", testResumeNode("a", 1))
+			j.flushFiles()
+			recordResumeFiles(j, "/open", testResumeNode("b", 2))
+			j.dirDone("/open", treeOpen)
+			j.dirDone("/empty", tree3)
+			recordResumeFiles(j, "/", testResumeNode("c", 3))
+			j.keepFiles()
+		}, []string{
+			resumeFilesRecord("/open", "a"),
+			resumeFilesRecord("/open", "b"),
+			resumeDirRecord("/open", treeOpen),
+			resumeDirRecord("/empty", tree3),
+			resumeFilesRecord("/", "c"),
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := rtest.TempDir(t)
+			aead := testResumeAEAD(t, 1)
+			j := openTestResumeJournal(t, dir, aead, newTestTreeIndex())
+			test.run(j)
+			rtest.OK(t, j.Close())
+			rtest.Equals(t, test.want, describeResumeRecords(t, readTestResumeRecords(t, dir, aead)))
+		})
+	}
+
+	t.Run("compaction", func(t *testing.T) {
+		dir := rtest.TempDir(t)
+		aead := testResumeAEAD(t, 1)
+		j := openTestResumeJournal(t, dir, aead, newTestTreeIndex())
+		finishDirs(j)
+		j.keepFiles()
+		rtest.OK(t, j.Close())
+
+		j = openTestResumeJournal(t, dir, aead, newTestTreeIndex(tree2))
+		rtest.Equals(t, map[string]restic.ID{"/2": tree2}, j.trees)
+		rtest.Equals(t, []string{"a", "b"}, resumeNodeNames(j.takeFiles("/1")))
+		rtest.Equals(t, 0, len(j.takeFiles("/2")))
+		rtest.OK(t, j.Close())
+		rtest.Equals(t, []string{
+			resumeFilesRecord("/1", "a,b"),
+			resumeDirRecord("/1", tree1),
+			resumeDirRecord("/2", tree2),
+		}, describeResumeRecords(t, readTestResumeRecords(t, dir, aead)))
+	})
+}
+
+func TestResumeJournalHeldFilesStayBounded(t *testing.T) {
+	// three of these files exceed the limit, two do not
+	large := func(name string) *data.Node {
+		node := testResumeNode(name, 1)
+		node.Content = testResumeContent(resumeHeldMaxSize * 2 / 5 / len(restic.ID{}))
+		return node
+	}
+	tree := testResumeTree("large")
+
+	for _, test := range []struct {
+		name string
+		run  func(j *ResumeJournal)
+		want []string
+	}{
+		{"many directories", func(j *ResumeJournal) {
+			for i, wantHeld := range []int{1, 2, 0, 1} {
+				dir := fmt.Sprintf("/%d", i)
+				recordResumeFiles(j, dir, large("f"))
+				j.dirDone(dir, tree)
+				rtest.Equals(t, wantHeld, len(j.held), fmt.Sprintf("held records after %d directories", i+1))
+			}
+		}, []string{
+			resumeDirRecord("/0", tree),
+			resumeDirRecord("/1", tree),
+			resumeDirRecord("/2", tree),
+			resumeFilesRecord("/0", "f"),
+			resumeDirRecord("/0", tree),
+			resumeFilesRecord("/1", "f"),
+			resumeDirRecord("/1", tree),
+			resumeFilesRecord("/2", "f"),
+			resumeDirRecord("/2", tree),
+			resumeDirRecord("/3", tree),
+		}},
+		{"one directory", func(j *ResumeJournal) {
+			recordResumeFiles(j, "/flat", large("f0"), large("f1"), large("f2"), large("f3"))
+			j.dirDone("/flat", tree)
+			rtest.Equals(t, 1, len(j.held), "held records")
+		}, []string{
+			resumeDirRecord("/flat", tree),
+			resumeFilesRecord("/flat", "f0"),
+			resumeDirRecord("/flat", tree),
+			resumeFilesRecord("/flat", "f1"),
+			resumeDirRecord("/flat", tree),
+			resumeFilesRecord("/flat", "f2"),
+			resumeDirRecord("/flat", tree),
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := rtest.TempDir(t)
+			aead := testResumeAEAD(t, 1)
+			j := openTestResumeJournal(t, dir, aead, newTestTreeIndex())
+			test.run(j)
+			rtest.Assert(t, j.heldSize > 0 && j.heldSize <= resumeHeldMaxSize, "%d bytes held", j.heldSize)
+			rtest.OK(t, j.Close())
+			rtest.Equals(t, test.want, describeResumeRecords(t, readTestResumeRecords(t, dir, aead)))
+		})
+	}
+}

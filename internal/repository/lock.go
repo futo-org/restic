@@ -33,6 +33,12 @@ type locker struct {
 
 const defaultRefreshInterval = 5 * time.Minute
 
+// createCancelDelay is how long a running refresh may still try to create the
+// new lock file once the lock is released. Cancelling it at once could leave
+// that file behind. Removing the old one is bounded by unlockCancelDelay. It
+// also bounds the removal of a first lock file whose creation was cancelled.
+const createCancelDelay = 1 * time.Second
+
 var lockerInst = &locker{
 	retrySleepStart: 5 * time.Second,
 	retrySleepMax:   60 * time.Second,
@@ -170,7 +176,13 @@ func (l *locker) refreshLocks(ctx context.Context, backend backend.Backend, unlo
 			}
 
 			debug.Log("refreshing locks")
-			err := lock.refresh(context.TODO())
+			refreshCtx, cancelRefresh := delayedCancelContext(ctx, createCancelDelay)
+			err := lock.refresh(refreshCtx)
+			cancelRefresh()
+			if ctx.Err() != nil {
+				debug.Log("lock released during its refresh: %v", err)
+				return
+			}
 			if err != nil {
 				logger("unable to refresh lock: %v\n", err)
 			} else {

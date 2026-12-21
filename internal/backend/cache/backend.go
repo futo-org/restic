@@ -85,6 +85,11 @@ func (b *cacheBackend) Save(ctx context.Context, h backend.Handle, rd backend.Re
 	err = b.Cache.save(h, rd)
 	if err != nil {
 		debug.Log("unable to save %v to cache: %v", h, err)
+		if ctx.Err() != nil {
+			// rd may end with ctx, but the caller has to learn that the backend
+			// stored the file
+			return nil
+		}
 		return err
 	}
 

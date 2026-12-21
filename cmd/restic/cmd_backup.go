@@ -59,7 +59,12 @@ Exit status is 12 if the password is incorrect.
 		GroupID:           cmdGroupDefault,
 		DisableAutoGenTag: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runBackup(cmd.Context(), opts, *globalOptions, globalOptions.Term, args)
+			opts.exit = Exit
+			err := runBackup(cmd.Context(), opts, *globalOptions, globalOptions.Term, args)
+			if opts.StopTimeout > 0 && errors.Is(err, restic.ErrStopped) {
+				exitSoon()
+			}
+			return err
 		},
 	}
 
@@ -98,6 +103,13 @@ type BackupOptions struct {
 	WalkConcurrency   uint
 	NoScan            bool
 	SkipIfUnchanged   bool
+	GracefulStop      bool
+	StopOnStdinClose  bool
+	StopTimeout       time.Duration
+
+	// exit ends the process if a finished backup does not end after it was
+	// stopped. It is nil if the process has to outlive the backup.
+	exit func(code int)
 
 	readConcurrencyFlag *pflag.Flag
 	walkConcurrencyFlag *pflag.Flag
@@ -145,6 +157,9 @@ func (opts *BackupOptions) AddFlags(f *pflag.FlagSet) {
 		f.BoolVar(&opts.ExcludeCloudFiles, "exclude-cloud-files", false, "excludes online-only cloud files (such as OneDrive, iCloud drive, …)")
 	}
 	f.BoolVar(&opts.SkipIfUnchanged, "skip-if-unchanged", false, "skip snapshot creation if identical to parent snapshot")
+	f.BoolVar(&opts.GracefulStop, "graceful-stop", false, "on the first SIGINT or SIGTERM, stop the backup and save its progress for the next run instead of cancelling it (a second signal cancels)")
+	f.BoolVar(&opts.StopOnStdinClose, "stop-on-stdin-close", false, "stop the backup and save its progress for the next run once stdin is closed (stdin must be a pipe that stays open until then)")
+	f.DurationVar(&opts.StopTimeout, "stop-timeout", 15*time.Second, "exit at most this long after --graceful-stop or --stop-on-stdin-close stopped the backup, dropping the uploads that are not finished in time (0 waits for all of them)")
 
 	opts.readConcurrencyFlag = f.Lookup("read-concurrency")
 	opts.walkConcurrencyFlag = f.Lookup("walk-concurrency")
@@ -312,15 +327,31 @@ func readFilenamesRaw(r io.Reader) (names []string, err error) {
 
 // Check returns an error when an invalid combination of options was set.
 func (opts BackupOptions) Check(gopts global.Options, args []string) error {
+	filesFrom := append(append(slices.Clone(opts.FilesFrom), opts.FilesFromVerbatim...), opts.FilesFromRaw...)
 	if gopts.Password == "" && !gopts.InsecureNoPassword {
 		if opts.Stdin {
 			return errors.Fatal("cannot read both password and data from stdin")
 		}
 
-		filesFrom := append(append(opts.FilesFrom, opts.FilesFromVerbatim...), opts.FilesFromRaw...)
 		if slices.Contains(filesFrom, "-") {
 			return errors.Fatal("unable to read password from stdin when data is to be read from stdin, use --password-file or $RESTIC_PASSWORD")
 		}
+
+		if opts.StopOnStdinClose {
+			return errors.Fatal("--stop-on-stdin-close cannot be used when the password is read from stdin, use --password-file or $RESTIC_PASSWORD")
+		}
+	}
+
+	if (opts.GracefulStop || opts.StopOnStdinClose) && (opts.Stdin || opts.StdinCommand) {
+		return errors.Fatal("--graceful-stop and --stop-on-stdin-close cannot be used with --stdin or --stdin-from-command, whose backups cannot be continued")
+	}
+
+	if opts.StopTimeout < 0 {
+		return errors.Fatal("--stop-timeout must not be negative")
+	}
+
+	if opts.StopOnStdinClose && slices.Contains(filesFrom, "-") {
+		return errors.Fatal("--stop-on-stdin-close cannot be used when the files to back up are read from stdin")
 	}
 
 	if opts.Stdin || opts.StdinCommand {
@@ -544,9 +575,8 @@ func openResumeJournal(repo *repository.Repository, opts BackupOptions, targets 
 	return archiver.OpenResumeJournal(dir, group.Key(), repo.Key(), repo)
 }
 
-func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, term ui.Terminal, args []string) error {
+func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, term ui.Terminal, args []string) (err error) {
 	var vsscfg fs.VSSConfig
-	var err error
 
 	var printer backup.ProgressPrinter
 	if gopts.JSON {
@@ -563,6 +593,32 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 	err = opts.Check(gopts, args)
 	if err != nil {
 		return err
+	}
+	if opts.StopOnStdinClose {
+		if err := checkStopInput(term.InputRaw()); err != nil {
+			return err
+		}
+	}
+
+	stop := newBackupStop()
+	ctx, cancelStopped := context.WithCancelCause(ctx)
+	defer cancelStopped(nil)
+	stopCtx := ctx
+	defer func() { err = stopError(stopCtx, err) }()
+	uploadsAbandoned, abandonUploads := context.WithCancel(context.Background())
+	defer abandonUploads()
+	finishStop := boundStop(stop, opts.StopTimeout, stopPhases{
+		abandonUploads: abandonUploads,
+		cancel:         func() { cancelStopped(errStopTimedOut) },
+		exit:           func() { exitStopTimedOut(gopts) },
+	})
+	defer finishStop()
+	if opts.GracefulStop {
+		defer stopOnFirstSignal(stop.request)()
+	}
+	if opts.StopOnStdinClose {
+		ignoreBrokenPipe()
+		stopOnInputClose(term.InputRaw(), stop.request)
 	}
 
 	success := true
@@ -593,6 +649,7 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		return err
 	}
 	defer unlock()
+	defer context.AfterFunc(uploadsAbandoned, repo.AbandonUploads)()
 
 	progressReporter := backup.NewProgress(printer, gopts.Quiet, gopts.JSON, term.CanUpdateStatus())
 	defer progressReporter.Done()
@@ -754,12 +811,24 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		ParentSnapshot:  parentSnapshot,
 		ProgramVersion:  "restic " + global.Version,
 		SkipIfUnchanged: opts.SkipIfUnchanged,
+		Stop:            stop.done,
 	}
 
 	if !gopts.JSON {
 		printer.V("start backup on %v", targets)
 	}
 	_, id, summary, err := arch.Snapshot(ctx, targets, snapshotOpts)
+	if err == nil {
+		// a slow unlock must not turn a finished backup into a stopped one
+		finishStop()
+		if opts.exit != nil {
+			code := 0
+			if !success {
+				code = 3
+			}
+			boundFinish(stop, opts.StopTimeout, func() { opts.exit(code) })
+		}
+	}
 	if err == nil && resume != nil {
 		if err := resume.Remove(); err != nil {
 			debug.Log("unable to remove resume journal: %v", err)
@@ -771,6 +840,13 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 
 	// let's see if one returned an error
 	werr := wg.Wait()
+
+	if errors.Is(err, restic.ErrStopped) {
+		if resume != nil && resume.Recording() && !gopts.JSON {
+			printer.P("the next backup continues with the files saved so far")
+		}
+		return fmt.Errorf("backup %w", err)
+	}
 
 	// return original error
 	if err != nil {

@@ -54,6 +54,9 @@ type Repository struct {
 
 	zeroChunkOnce sync.Once
 	zeroChunkID   restic.ID
+
+	abandoned context.Context
+	abandon   context.CancelFunc
 }
 
 // internalRepository allows using SaveUnpacked and RemoveUnpacked with all FileTypes
@@ -143,6 +146,7 @@ func New(be backend.Backend, opts Options) (*Repository, error) {
 		idx:         index.NewMasterIndex(),
 		packerCount: defaultPackerCount,
 	}
+	repo.abandoned, repo.abandon = context.WithCancel(context.Background())
 
 	return repo, nil
 }
@@ -486,7 +490,8 @@ func (r *Repository) decompressUnpacked(p []byte) ([]byte, error) {
 }
 
 // SaveUnpacked encrypts data and stores it in the backend. Returned is the
-// storage hash.
+// storage hash, also along with an error of the backend, which may have stored
+// the file nevertheless.
 func (r *Repository) SaveUnpacked(ctx context.Context, t restic.WriteableFileType, buf []byte) (id restic.ID, err error) {
 	return r.saveUnpacked(ctx, t.ToFileType(), buf)
 }
@@ -526,7 +531,7 @@ func (r *Repository) saveUnpacked(ctx context.Context, t restic.FileType, buf []
 	err = r.be.Save(ctx, h, backend.NewByteReader(ciphertext, r.be.Hasher()))
 	if err != nil {
 		debug.Log("error saving blob %v: %v", h, err)
-		return restic.ID{}, err
+		return id, err
 	}
 
 	debug.Log("blob %v saved", h)
@@ -590,13 +595,16 @@ func (r *Repository) WithBlobUploader(ctx context.Context, fn func(ctx context.C
 		}()
 		err := fn(ctx, &blobSaverRepo{repo: r})
 		inCallback = false
-		if err != nil {
+		if err != nil && !errors.Is(err, restic.ErrStopped) {
 			return err
 		}
 		if err := r.flush(ctx); err != nil {
 			return fmt.Errorf("error flushing repository: %w", err)
 		}
-		return nil
+		if err == nil && r.abandoned.Err() != nil {
+			return restic.ErrStopped
+		}
+		return err
 	})
 	return wg.Wait()
 }
@@ -638,14 +646,19 @@ func (r *blobSaverRepo) FlushTreePacks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, p := range pending {
+	for i, p := range pending {
 		if err := r.repo.savePacker(ctx, restic.TreeBlob, p); err != nil {
+			for _, dropped := range pending[i+1:] {
+				_ = dropped.tmpfile.Close()
+			}
 			return err
 		}
 	}
 	for _, stored := range queued {
 		select {
 		case <-stored:
+		case <-r.repo.abandoned.Done():
+			return r.repo.checkAbandoned(ctx)
 		case <-ctx.Done():
 			return ctx.Err()
 		}

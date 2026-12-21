@@ -122,6 +122,41 @@ func TestBackend(t *testing.T) {
 	}
 }
 
+type cancelOnSaveBackend struct {
+	backend.Backend
+	cancel context.CancelFunc
+}
+
+func (be *cancelOnSaveBackend) Save(ctx context.Context, h backend.Handle, rd backend.RewindReader) error {
+	defer be.cancel()
+	return be.Backend.Save(ctx, h, rd)
+}
+
+type cancelledReader struct {
+	backend.RewindReader
+	ctx context.Context
+}
+
+func (r *cancelledReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.RewindReader.Read(p)
+}
+
+func TestSaveCancelledAfterFileWasStored(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	be := mem.New()
+	c := TestNewCache(t)
+	wbe := c.Wrap(&cancelOnSaveBackend{Backend: be, cancel: cancel}, t.Logf)
+
+	h, data := randomData(5234)
+	test.OK(t, wbe.Save(ctx, h, &cancelledReader{RewindReader: backend.NewByteReader(data, be.Hasher()), ctx: ctx}))
+	test.Assert(t, !c.Has(h), "the cache has an incomplete file")
+	loadAndCompare(t, wbe, h, data)
+}
+
 type loadCountingBackend struct {
 	backend.Backend
 	ctr int

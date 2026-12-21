@@ -178,7 +178,8 @@ func searchKey(ctx context.Context, s *Repository, password string, maxKeys int,
 	})
 
 	if err == context.Canceled {
-		err = nil
+		// nil if only listCtx was cancelled, because a key was found
+		err = ctx.Err()
 	}
 
 	if err != nil {

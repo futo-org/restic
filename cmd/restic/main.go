@@ -20,6 +20,7 @@ import (
 	"github.com/restic/restic/internal/feature"
 	"github.com/restic/restic/internal/global"
 	"github.com/restic/restic/internal/repository"
+	"github.com/restic/restic/internal/restic"
 	"github.com/restic/restic/internal/ui/termstatus"
 )
 
@@ -201,7 +202,7 @@ func main() {
 		exitMessage = fmt.Sprintf("%v\nthe `unlock` command can be used to remove stale locks", err)
 	case err == ErrInvalidSourceData:
 		exitMessage = fmt.Sprintf("Warning: %v", err)
-	case errors.IsFatal(err):
+	case errors.IsFatal(err), errors.Is(err, restic.ErrStopped):
 		exitMessage = err.Error()
 	case errors.Is(err, repository.ErrNoKeyFound):
 		exitMessage = fmt.Sprintf("Fatal: %v", err)
@@ -231,7 +232,7 @@ func main() {
 		exitCode = 11
 	case errors.Is(err, repository.ErrNoKeyFound):
 		exitCode = 12
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, restic.ErrStopped):
 		exitCode = 130
 	default:
 		exitCode = 1
