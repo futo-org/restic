@@ -292,8 +292,8 @@ func (s *fileSaver) saveFile(ctx context.Context, chnker restic.Chunker, chunkSt
 		return
 	}
 
-	fnr.node = node
 	lock.Lock()
+	fnr.node = node
 	// require one additional completeFuture() call to ensure that the future only completes
 	// after reaching the end of this method
 	remaining += idx + 1

@@ -32,7 +32,7 @@ func NewTextProgress(term ui.Terminal, verbosity uint) ProgressPrinter {
 }
 
 // Update updates the status lines.
-func (b *textProgress) Update(total, processed Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64) {
+func (b *textProgress) Update(total, processed, _ Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64) {
 	var status string
 	if total.Files == 0 && total.Dirs == 0 {
 		// no total count available yet

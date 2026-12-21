@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/restic/restic/internal/backend"
@@ -26,6 +27,7 @@ type packer struct {
 	*pack.Packer
 	tmpfile *os.File
 	bufWr   *bufio.Writer
+	stored  chan struct{}
 }
 
 // packerManager keeps a list of open packs and creates new on demand.
@@ -37,6 +39,9 @@ type packerManager struct {
 	pm       sync.Mutex
 	packers  []*packer
 	packSize uint
+
+	trackQueued bool
+	queued      []<-chan struct{}
 }
 
 const defaultPackerCount = 2
@@ -64,12 +69,43 @@ func (r *packerManager) Flush(ctx context.Context) error {
 
 	for _, packer := range pendingPackers {
 		debug.Log("manually flushing pending pack")
-		err := r.queueFn(ctx, r.tpe, packer)
+		err := r.queue(ctx, r.tpe, packer)
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// TakePending hands over the partially filled packers without waiting for
+// them to fill up, merged where they fit into one pack. With trackQueued, it
+// also returns channels for outstanding uploads since the last call.
+// Each channel is closed once its pack is stored.
+func (r *packerManager) TakePending() (pending []*packer, queued []<-chan struct{}, err error) {
+	r.pm.Lock()
+	defer r.pm.Unlock()
+
+	queued = r.queued
+	r.queued = nil
+	pending, err = r.mergePackers()
+	return pending, queued, err
+}
+
+func (r *packerManager) queue(ctx context.Context, t restic.BlobType, p *packer) error {
+	if r.trackQueued {
+		// StorePack has already indexed completed uploads. Only outstanding
+		// packs can still delay a checkpoint, which may be hours away.
+		r.queued = slices.DeleteFunc(r.queued, func(stored <-chan struct{}) bool {
+			select {
+			case <-stored:
+				return true
+			default:
+				return false
+			}
+		})
+		r.queued = append(r.queued, p.stored)
+	}
+	return r.queueFn(ctx, t, p)
 }
 
 // mergePackers merges small pack files before those are uploaded by Flush(). The main
@@ -87,7 +123,7 @@ func (r *packerManager) mergePackers() ([]*packer, error) {
 		r.packers[i] = nil
 		if p == nil {
 			p = packer
-		} else if p.Size()+packer.Size() < r.packSize {
+		} else if p.Size()+packer.Size() < r.packSize && uint(p.Count()+packer.Count()) <= pack.MaxHeaderEntries {
 			// merge if the result stays below the target pack size
 			err := packer.bufWr.Flush()
 			if err != nil {
@@ -101,6 +137,10 @@ func (r *packerManager) mergePackers() ([]*packer, error) {
 			err = p.Merge(packer.Packer, packer.tmpfile)
 			if err != nil {
 				return nil, err
+			}
+			err = packer.tmpfile.Close()
+			if err != nil {
+				return nil, errors.Wrap(err, "close tempfile")
 			}
 		} else {
 			pendingPackers = append(pendingPackers, p)
@@ -140,7 +180,7 @@ func (r *packerManager) SaveBlob(ctx context.Context, t restic.BlobType, id rest
 
 	// call while holding lock to prevent findPacker from creating new packers if the uploaders are busy
 	// else write the pack to the backend
-	err = r.queueFn(ctx, t, packer)
+	err = r.queue(ctx, t, packer)
 	if err != nil {
 		return 0, err
 	}
@@ -212,6 +252,7 @@ func (r *packerManager) newPacker() (pck *packer, err error) {
 		Packer:  p,
 		tmpfile: tmpfile,
 		bufWr:   bufWr,
+		stored:  make(chan struct{}),
 	}
 
 	return pck, nil
@@ -274,5 +315,9 @@ func (r *Repository) savePacker(ctx context.Context, t restic.BlobType, p *packe
 
 	// update blobs in the index
 	debug.Log("  updating blobs %v to pack %v", p.Packer.Blobs(), id)
-	return r.idx.StorePack(ctx, id, p.Packer.Blobs(), &internalRepository{r})
+	err = r.idx.StorePack(ctx, id, p.Packer.Blobs(), &internalRepository{r})
+	if err == nil {
+		close(p.stored)
+	}
+	return err
 }

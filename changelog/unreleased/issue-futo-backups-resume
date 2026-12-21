@@ -1,0 +1,18 @@
+Enhancement: Resume an interrupted `backup` without reading stored files again
+
+When a backup failed or was killed, the next run had to read every file again,
+because the snapshot that would have served as its parent was never saved. For
+an initial backup of a large folder, or of many small files, this repeated
+hours of work.
+
+Restic now keeps a journal of the backup's progress in the local cache. Every
+ten minutes it stores the trees and the index written so far and records the
+files finished in directories that are still being read. The next run with
+the same targets uses the journal like a parent snapshot: a file whose size,
+modification time, change time and inode are unchanged, and whose data is in
+the repository, is not read again. The journal is removed once a snapshot is
+saved, and it is not used with `--force`, `--dry-run`, `--stdin` or
+`--no-cache`. The JSON output of `backup` reports the reused files as
+`files_resumed` and `bytes_resumed`.
+
+https://github.com/restic/restic/pull/22199

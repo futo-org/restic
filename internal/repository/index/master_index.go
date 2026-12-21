@@ -17,7 +17,15 @@ import (
 type MasterIndex struct {
 	idx          []*Index
 	pendingBlobs map[restic.BlobHandle]uint
+	saving       map[*indexSave]struct{}
 	idxMutex     sync.RWMutex
+}
+
+// indexSave is a save of the indexes that StorePack finalized because they
+// were full.
+type indexSave struct {
+	done chan struct{}
+	err  error
 }
 
 // NewMasterIndex creates a new master index.
@@ -174,7 +182,8 @@ func (mi *MasterIndex) storePack(id restic.ID, blobs pack.Blobs) {
 
 // finalizeNotFinalIndexes finalizes all indexes that
 // have not yet been saved and returns that list
-func (mi *MasterIndex) finalizeNotFinalIndexes() []*Index {
+// It also returns the saves of full indexes that are running at that moment.
+func (mi *MasterIndex) finalizeNotFinalIndexes() ([]*Index, []*indexSave) {
 	mi.idxMutex.Lock()
 	defer mi.idxMutex.Unlock()
 
@@ -187,12 +196,18 @@ func (mi *MasterIndex) finalizeNotFinalIndexes() []*Index {
 		}
 	}
 
+	running := make([]*indexSave, 0, len(mi.saving))
+	for save := range mi.saving {
+		running = append(running, save)
+	}
+
 	debug.Log("return %d indexes", len(list))
-	return list
+	return list, running
 }
 
-// finalizeFullIndexes finalizes all indexes that are full and returns that list.
-func (mi *MasterIndex) finalizeFullIndexes() []*Index {
+// finalizeFullIndexes finalizes all indexes that are full and returns that list,
+// together with their save that Flush can wait for. The save must be finished.
+func (mi *MasterIndex) finalizeFullIndexes() ([]*Index, *indexSave) {
 	mi.idxMutex.Lock()
 	defer mi.idxMutex.Unlock()
 
@@ -214,7 +229,25 @@ func (mi *MasterIndex) finalizeFullIndexes() []*Index {
 	}
 
 	debug.Log("return %d indexes", len(list))
-	return list
+	if len(list) == 0 {
+		return nil, nil
+	}
+
+	save := &indexSave{done: make(chan struct{})}
+	if mi.saving == nil {
+		mi.saving = make(map[*indexSave]struct{})
+	}
+	mi.saving[save] = struct{}{}
+	return list, save
+}
+
+func (mi *MasterIndex) finishSave(save *indexSave, err error) {
+	mi.idxMutex.Lock()
+	delete(mi.saving, save)
+	mi.idxMutex.Unlock()
+
+	save.err = err
+	close(save.done)
 }
 
 // Values returns an iterator over all blobs known to the index. This blocks any
@@ -652,14 +685,36 @@ func (mi *MasterIndex) saveIndex(ctx context.Context, r restic.SaverUnpacked[res
 	return mi.MergeFinalIndexes()
 }
 
-// Flush saves all new indexes in the backend.
+// Flush saves all new indexes in the backend. It also waits for the full
+// indexes that StorePack is saving, so that every pack stored before the call
+// is in a saved index once Flush returns.
 func (mi *MasterIndex) Flush(ctx context.Context, r restic.SaverUnpacked[restic.FileType]) error {
-	return mi.saveIndex(ctx, r, mi.finalizeNotFinalIndexes()...)
+	list, running := mi.finalizeNotFinalIndexes()
+	if err := mi.saveIndex(ctx, r, list...); err != nil {
+		return err
+	}
+
+	for _, save := range running {
+		select {
+		case <-save.done:
+			if save.err != nil {
+				return save.err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // saveFullIndex saves all full indexes in the backend.
 func (mi *MasterIndex) saveFullIndex(ctx context.Context, r restic.SaverUnpacked[restic.FileType]) error {
-	return mi.saveIndex(ctx, r, mi.finalizeFullIndexes()...)
+	list, save := mi.finalizeFullIndexes()
+	err := mi.saveIndex(ctx, r, list...)
+	if save != nil {
+		mi.finishSave(save, err)
+	}
+	return err
 }
 
 // ListPacks returns the blobs of the specified pack files grouped by pack file.

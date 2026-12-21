@@ -39,7 +39,7 @@ func (b *jsonProgress) error(status any) {
 }
 
 // Update updates the status lines.
-func (b *jsonProgress) Update(total, processed Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64) {
+func (b *jsonProgress) Update(total, processed, resumed Counter, errors uint, currentFiles map[string]struct{}, start time.Time, secs uint64) {
 	status := statusUpdate{
 		MessageType:      "status",
 		SecondsElapsed:   uint64(time.Since(start) / time.Second),
@@ -48,6 +48,8 @@ func (b *jsonProgress) Update(total, processed Counter, errors uint, currentFile
 		FilesDone:        processed.Files,
 		TotalBytes:       total.Bytes,
 		BytesDone:        processed.Bytes,
+		FilesResumed:     resumed.Files,
+		BytesResumed:     resumed.Bytes,
 		ErrorCount:       errors,
 	}
 
@@ -188,6 +190,8 @@ func (b *jsonProgress) Finish(snapshotID restic.ID, summary *archiver.Summary, d
 		TotalDuration:       summary.BackupEnd.Sub(summary.BackupStart).Seconds(),
 		SnapshotID:          id,
 		DryRun:              dryRun,
+		FilesResumed:        summary.FilesResumed,
+		BytesResumed:        summary.BytesResumed,
 	})
 }
 
@@ -204,6 +208,8 @@ type statusUpdate struct {
 	FilesDone        uint64   `json:"files_done,omitempty"`
 	TotalBytes       uint64   `json:"total_bytes,omitempty"`
 	BytesDone        uint64   `json:"bytes_done,omitempty"`
+	FilesResumed     uint64   `json:"files_resumed,omitempty"`
+	BytesResumed     uint64   `json:"bytes_resumed,omitempty"`
 	ErrorCount       uint     `json:"error_count,omitempty"`
 	CurrentFiles     []string `json:"current_files,omitempty"`
 }
@@ -250,6 +256,8 @@ type summaryOutput struct {
 	BackupEnd           time.Time `json:"backup_end"`
 	SnapshotID          string    `json:"snapshot_id,omitempty"`
 	DryRun              bool      `json:"dry_run,omitempty"`
+	FilesResumed        uint      `json:"files_resumed,omitempty"`
+	BytesResumed        uint64    `json:"bytes_resumed,omitempty"`
 }
 
 type VerboseExclude struct {

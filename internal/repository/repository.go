@@ -610,6 +610,7 @@ func (r *Repository) startPackUploader(ctx context.Context, wg *errgroup.Group) 
 	r.packerWg = innerWg
 	r.uploader = newPackerUploader(ctx, innerWg, r, r.Connections())
 	r.treePM = newPackerManager(r.key, restic.TreeBlob, r.PackSize(), r.packerCount, r.uploader.QueuePacker)
+	r.treePM.trackQueued = true
 	r.dataPM = newPackerManager(r.key, restic.DataBlob, r.PackSize(), r.packerCount, r.uploader.QueuePacker)
 
 	wg.Go(func() error {
@@ -627,6 +628,29 @@ func (r *blobSaverRepo) SaveBlob(ctx context.Context, t restic.BlobType, buf []b
 
 func (r *blobSaverRepo) SaveBlobAsync(ctx context.Context, t restic.BlobType, buf []byte, id restic.ID, storeDuplicate bool, cb func(newID restic.ID, known bool, size int, err error)) {
 	r.repo.saveBlobAsync(ctx, t, buf, id, storeDuplicate, cb)
+}
+
+// FlushTreePacks stores the partially filled tree packs, waits for the full
+// ones still being uploaded and then saves the index, so that every tree saved
+// so far is found again after an interruption.
+func (r *blobSaverRepo) FlushTreePacks(ctx context.Context) error {
+	pending, queued, err := r.repo.treePM.TakePending()
+	if err != nil {
+		return err
+	}
+	for _, p := range pending {
+		if err := r.repo.savePacker(ctx, restic.TreeBlob, p); err != nil {
+			return err
+		}
+	}
+	for _, stored := range queued {
+		select {
+		case <-stored:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return r.repo.idx.Flush(ctx, &internalRepository{r.repo})
 }
 
 // Flush saves all remaining packs and the index

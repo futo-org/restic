@@ -278,6 +278,14 @@ Status
 +-----------------------+-----------------------------------------------------+----------+
 | ``bytes_done``        | Number of bytes completed (backed up to repo)       | uint64   |
 +-----------------------+-----------------------------------------------------+----------+
+| ``files_resumed``     | Subset of ``files_done`` reused                     | uint64   |
+|                       | from an interrupted backup, excluding parent        |          |
+|                       | snapshot reuse. Omitted when zero.                  |          |
++-----------------------+-----------------------------------------------------+----------+
+| ``bytes_resumed``     | Subset of ``bytes_done`` reused                     | uint64   |
+|                       | from an interrupted backup, excluding parent        |          |
+|                       | snapshot reuse. Omitted when zero.                  |          |
++-----------------------+-----------------------------------------------------+----------+
 | ``error_count``       | Number of errors                                    | uint64   |
 +-----------------------+-----------------------------------------------------+----------+
 | ``current_files``     | List of files currently being backed up             | []string |
@@ -365,6 +373,14 @@ Summary is the last output line in a successful backup.
 | ``total_files_processed`` | Total number of files processed                      | uint64    |
 +---------------------------+------------------------------------------------------+-----------+
 | ``total_bytes_processed`` | Total number of bytes processed                      | uint64    |
++---------------------------+------------------------------------------------------+-----------+
+| ``files_resumed``         | Subset of ``total_files_processed`` reused           | uint      |
+|                           | from an interrupted backup, excluding parent         |           |
+|                           | snapshot reuse. Omitted when zero.                   |           |
++---------------------------+------------------------------------------------------+-----------+
+| ``bytes_resumed``         | Subset of ``total_bytes_processed`` reused           | uint64    |
+|                           | from an interrupted backup, excluding parent         |           |
+|                           | snapshot reuse. Omitted when zero.                   |           |
 +---------------------------+------------------------------------------------------+-----------+
 | ``backup_start``          | Time at which the backup was started                 | time.Time |
 +---------------------------+------------------------------------------------------+-----------+

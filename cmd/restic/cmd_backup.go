@@ -516,6 +516,34 @@ func findParentSnapshot(ctx context.Context, repo restic.ListerLoaderUnpacked, o
 	return sn, err
 }
 
+const resumeJournalMaxAge = 30 * 24 * time.Hour
+
+// openResumeJournal returns the journal of this backup's group, so that an
+// interrupted run is resumed under the same conditions as a parent snapshot is
+// found. It is not used for backups that are not supposed to reuse anything
+// or to write to the cache.
+func openResumeJournal(repo *repository.Repository, opts BackupOptions, targets []string) *archiver.ResumeJournal {
+	if opts.DryRun || opts.Force || opts.Stdin || opts.StdinCommand || repo.Cache() == nil {
+		return nil
+	}
+
+	dir := filepath.Join(repo.Cache().BaseDir(), repo.Config().ID, "resume")
+	archiver.SweepResumeJournals(dir, resumeJournalMaxAge, time.Now())
+
+	var group archiver.ResumeGroup
+	if opts.GroupBy.Host {
+		host := opts.Host
+		group.Host = &host
+	}
+	if opts.GroupBy.Path {
+		group.Paths = append([]string{}, targets...)
+	}
+	if opts.GroupBy.Tag {
+		group.Tags = append([]string{}, opts.Tags.Flatten()...)
+	}
+	return archiver.OpenResumeJournal(dir, group.Key(), repo.Key(), repo)
+}
+
 func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, term ui.Terminal, args []string) error {
 	var vsscfg fs.VSSConfig
 	var err error
@@ -653,6 +681,18 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		return err
 	}
 
+	resume := openResumeJournal(repo, opts, targets)
+	if resume != nil {
+		defer func() {
+			if err := resume.Close(); err != nil {
+				debug.Log("unable to close resume journal: %v", err)
+			}
+		}()
+		if stats := resume.Stats(); !gopts.JSON && (stats.Dirs > 0 || stats.Files > 0) {
+			printer.P("resuming interrupted backup: %d directories and %d files available\n", stats.Dirs, stats.Files)
+		}
+	}
+
 	selectByNameFilter := archiver.CombineRejectByNames(rejectByNameFuncs)
 	selectFilter := archiver.CombineRejects(rejectFuncs)
 
@@ -693,6 +733,8 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 	arch.StartFile = progressReporter.StartFile
 	arch.CompleteBlob = progressReporter.CompleteBlob
 	arch.ExcludedItem = progressReporter.ExcludedItem
+	arch.Resume = resume
+	arch.ResumedFile = progressReporter.ResumedFile
 
 	if opts.IgnoreInode {
 		// --ignore-inode implies --ignore-ctime: on FUSE, the ctime is not
@@ -718,6 +760,11 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 		printer.V("start backup on %v", targets)
 	}
 	_, id, summary, err := arch.Snapshot(ctx, targets, snapshotOpts)
+	if err == nil && resume != nil {
+		if err := resume.Remove(); err != nil {
+			debug.Log("unable to remove resume journal: %v", err)
+		}
+	}
 
 	// cleanly shutdown all running goroutines
 	cancel()
